@@ -558,3 +558,116 @@ This is the setting that gives the lowest latency while not optimizing away our 
 - Only bank 0 was checked at the block level, and only a 1 GiB window of the 8 GiB card was scanned
 - The timing probe cannot separate bytes within one 32-byte DRAM sector, so "every byte" means "every sector"
 - The number of banks is not measured: the tool only reports the `MAX_BANKS` it was asked to find
+
+##### tREFI / refresh-sync delay sweep
+- Test: `sync_delay` (Step 2's delay-alignment tool) on bank 0, row-set filtered to the 4,072 full 2 KiB row groups, rowId 2000, 24 aggressors, 8 warps x 3 threads, 10,000 iterations per delay step, delay swept from 0 to 1999 (loop-iteration units)
+- Calibration: from the raw timing file, elapsed time per round scales about linearly with the delay parameter at roughly 15 ns per loop-iteration unit (618 ns at delay 0, up to about 30.6 microseconds at delay 1999) — comfortably covering the standard GDDR6 tREFI candidates (1950 / 3900 / 7800 ns, i.e. tREFI, 2x, and 4x)
+- Plotted `# ACTS / tREFI` against delay for all three tREFI candidates (`util/gen_plots.sh`, wrapping the README's `util/plot_delay.py`)
+- Result: no flat-lined plateau appears in any of the three plots. Note that `plot_delay.py`'s formula (`iterations * trefi / y * 24`) uses the trefi guess only as a constant multiplier, so the three plots are identical in shape and only rescaled vertically — meaning the absence of a plateau is a property of the raw timing data itself, not of a wrong trefi guess
+- Interpretation: this run found no detectable REF-synchronization signature over this delay range on this GPU/driver/WSL2 setup. This is reported as a negative/inconclusive result rather than a measured tREFI value; it has not been cross-validated against a non-WSL2 (bare-metal Linux) run, which would be a natural next step before concluding the effect is truly absent on this hardware
+
+### Multi-warp interference probe
+Setup: RTX 4060 Laptop GPU under WSL2, bank 0 only (`ROW_SET_0.txt`), one probe row (row-set index 3500), aggressors starting at index 500, 3 threads per aggressor warp, burst 16, 20,000 probe rounds per trial, 10 trials per condition. All counts are aggressor accesses issued, not exact ACTs. Detections are "candidate interference", not confirmed REF/RFM.
+
+1. **"Time to first spike" is not a usable measurement here.** The idle probe baseline is about 360 ns (median), with frequent mild spikes of 400-590 ns and rare host-scale stalls above 100 us (up to about 375 us). Pressure-free controls triggered detection in 50-100% of trials, with both a median + 4*MAD threshold (10/10 false positives at every warp count) and a more robust threshold of about 720-740 ns (50-80%). The W_eff/N_eff values from those runs are noise-dominated and should not be reported. Detections firing with 0 accesses issued at 4 and 8 warps point to a start-up transient.
+2. **Rate-based analysis works.** Counting clusters of consecutive over-threshold probes per ms over the full run (`--rate-mode` plus `util/analyze_interference_clusters.py`) gives clean idle controls (about 0 clusters/ms).
+3. **A pressure-dependent effect appears only with enough distinct rows.** With 2 or 8 aggressor rows there was no effect at any warp count. With 24 distinct rows, the median cluster rate (clusters/ms, pressure vs idle control) was 0 vs 0 at 1 warp, 0.27 vs 0 at 2, 6.7 vs 0 at 4 and 40 vs 0 at 8. The p25-p75 ranges do not overlap the controls at 2, 4 and 8 warps.
+4. **The effect needs different rows, not just traffic volume.** Cycling 24 pointers within a single row (`--agg-mode 1`, similar access volume) brought the rate back to about the idle level (at most 0.015 clusters/ms; 8 warps: 0.007 vs 40).
+5. **The clusters do not look periodic.** Inter-cluster gaps are broad (p90/p10 between 6 and 111) and the median gap shrinks as warps increase (about 1284, 61, 18 us at 2, 4, 8 warps). Events are small (peak about 800-850 ns, about 2.3x baseline) and usually one probe long.
+
+What this supports: probe latency rises when many concurrent warps access many distinct rows, and this is not explained by access count alone. This is consistent with bank-level contention or row-conflict effects.
+What it does not support: that any of this is REF or RFM. The load-dependent, non-periodic pattern argues against a fixed refresh interval, and a threshold-triggered RFM effect has not been tested.
+Not yet established: that the aggressors and the probe actually share a bank (this is inferred from the row-set file). Planned control: `--agg-mode 2 --agg-shift <bytes>` re-runs the 24-row pattern with every aggressor address displaced by a fixed byte shift (swept over e.g. 256, 512, 1024, 2048, 4096, 8192). A shifted address is only a *candidate* different-bank address; a probe-vs-aggressor pair-latency check was tried and could not separate same-bank from other pairs (all about 395 ns), so bank membership is judged only from whether the cluster rate drops. A drop for some shifts but not others would point to bank-selecting address bits; no drop for any shift would be uninformative about bank effects.
+
+Correction: an earlier shift sweep (256..8192 bytes, 30-54 clusters/ms at every shift) is **invalid**. A host argument-count bug meant `agg_mode`/`agg_shift` were ignored, so those runs were identical to mode 0. The bug is fixed; the sweep must be re-run.
+
+Valid shift sweep (`--agg-mode 2`, 8 warps, 24 agg, rate mode, median pressure clusters/ms; idle controls ~0 everywhere). Shifts 0, 256, 512 were repeated 3 times, with identical outcomes each time:
+
+| shift (bytes) | clusters/ms |
+|---|---|
+| 0, 32, 64, 128, 512 | ~29-32 (effect kept; 0/256/512 reproduced 3/3) |
+| 256, 384, 768 | 0 (effect gone; 256 reproduced 3/3) |
+| 1024 | 0.6 (single-probe clusters) |
+| 2048, 4096, 8192 | ~0 |
+
+The effect is address-dependent and reproducible: it survives shifts that leave bit 8 (256 B) clear and below 1024 (0, 32, 64, 128, 512) and disappears when bit 8 is set (256, 384, 768) and for shifts of 1024 and above. This is a statement about which displaced address sets still interact with the probe; it is not proof of a DRAM bank mapping (L2 slice/set or channel selection is not ruled out). Shifted addresses remain only candidate different-bank addresses. A true two-bank control (via `same_allocation_map`) is still needed.
+
+Idle-probe periodicity: idle probes show regular-looking spikes whose apparent gap changes with the probe round time (aliasing of an unknown faster phenomenon). A Lomb-Scargle search (`util/analyze_probe_lombscargle.py`) on 6 idle runs with jittered probe spacing (`probe_jitter_ns=3000`) found no period above the shuffled-null 99.9th percentile (best 1.1x, 0.5-200 us). The earlier regularity is therefore best treated as a sampling artifact; no period is identified.
+Caveats: the roughly 740 ns threshold hides smaller deviations; one run set per condition; WSL2 adds noise.
+
+## Effective Interference Window (REF/RFM) Experiment
+
+This is a separate, additional experimental module (not part of the original artifact's reproduction steps) for estimating, on this RTX 4060 Laptop GPU, the **effective hammering window**: how long, and how many DRAM row activations, can occur before either normal refresh (REF) or Refresh Management (RFM) causes a measurable memory-access latency deviation. It is motivated by:
+- GPUHammer (USENIX Security 2025)
+- "Not So Refreshing: Attacking GPUs using RFM Rowhammer Mitigation" (USENIX Security 2025)
+
+**This experiment does not determine whether a detected deviation is caused by REF, RFM, GPU clock changes, memory-controller queueing, or OS/WSL2 scheduling noise.** Every positive detection is reported only as *candidate refresh-related interference*. The measured quantities, `W_eff` (elapsed time to first detection) and `N_eff` (row activations completed by then), are empirical and workload-dependent — they are not claimed to equal `tREFI` or any datasheet RFM threshold, and the RTX 4060 Laptop's behavior is not assumed to match the desktop RTX 4060 or A6000 configurations used in prior papers (which reportedly found three RFM sub-banks per bank — not assumed here).
+
+### What's directly observable vs. inferred
+- **Directly observable:** per-round probe-access latency (`clock64()`-timed `discard.global.L2` + `ld.volatile`), cumulative elapsed time, cumulative count of aggressor-row discard+reload operations issued, GPU clock/temperature/power-state at trial start (via `nvidia-smi`).
+- **Inferred / assumed, not proven:** that a discard+reload pair actually causes a fresh DRAM row activation (ACT) rather than, e.g., a cache-coherence side effect; that the row-set file's index order has no bearing on physical row adjacency (aggressor and probe rows are only guaranteed to be *different entries* in the same per-bank row-set, not a verified physical distance); that a latency spike above the derived threshold reflects a refresh-related stall rather than coincidental scheduling/queueing noise (this is why a false-positive rate is measured from pressure-free control trials using the same threshold).
+
+### Files
+- `src/re_gddr/interference_probe_main.cu` — new CUDA executable (`interference_probe`). A single-thread kernel alternates between a burst of `burst_size` discard+reload accesses to aggressor rows (the activation-pressure "knob") and one `clock64()`-timed discard+reload access to a dedicated probe row, recording `(round, cumulative_activation_count, cumulative_elapsed_ns, round_elapsed_ns, probe_latency_ns)` per round. `burst_size=0` is a built-in control/baseline mode — it runs through the identical row-set/pattern/eviction path with no aggressor pressure, so baseline and pressure trials differ in nothing except burst size. Detection (first round whose probe latency exceeds a caller-supplied threshold, in raw `clock64()` ticks) happens on-device so the kernel can stop early plus a configurable number of confirmation rounds, bounding trial runtime.
+- `util/run_interference_experiment.py` — orchestrates the full Stage A/B/C protocol:
+  1. **Stage A (baseline):** runs `--control-trials` repetitions at `burst_size=0` with on-device detection disabled, pools every probe-latency sample across those trials, and derives a detection threshold as `median + k * MAD` (falling back to `2 * median` if MAD is too small relative to the median, same rationale as the existing `util/analyze_refresh_probe.py`).
+  2. **Stage B (false-positive control):** runs `--fp-trials` more `burst_size=0` trials, this time with on-device detection enabled using the derived threshold, and reports what fraction falsely trigger "detected" — this is the headline false-positive-rate control required before trusting any detection at higher pressure.
+  3. **Stage C (pressure comparison):** runs `--trials-per-level` trials at each of `--pressure-levels` (default low=1 / moderate=16 / high=64 aggressor accesses between probe samples), recording `W_eff`/`N_eff` per trial.
+  Writes `trials.csv` (one row per trial, columns: `trial_id, activation_pressure, pressure_label, elapsed_time_ns, activation_count, baseline_latency_ns, observed_latency_ns, interference_detected, gpu_clock_mhz, gpu_temperature_c, gpu_pstate, rounds_completed, threshold_ns, samples_file`) and `summary.json` (trial counts, median/min/max `W_eff`/`N_eff` per level, baseline stats, false-positive rate).
+- `util/plot_interference.py` — reads a results directory and produces `observed_latency_vs_time.png`, `activations_vs_time.png` (one representative trial overlaid per pressure level), and `w_eff_vs_pressure.png` (per-trial `W_eff` scatter + per-level median, log-x axis over burst size).
+
+### Example invocation
+```bash
+# Build (from src/out/build, with the rmm_dev conda env active):
+cmake .. && cmake --build . --target interference_probe -j4
+
+# Run the full experiment (uses results/row_sets/ROW_SET_0.txt by default):
+export HAMMER_ROOT=/path/to/gpuhammer
+python3 util/run_interference_experiment.py \
+  --control-trials 5 --fp-trials 5 --trials-per-level 5 \
+  --max-rounds 20000 --warmup-rounds 2000 \
+  --pressure-levels 1 16 64
+
+# Plot:
+MPLBACKEND=Agg python3 util/plot_interference.py results/interference_<timestamp>
+```
+Run `python3 util/run_interference_experiment.py --help` for all configurable parameters (row-set file, memory size, aggressor/probe row selection, step size, round/trial counts, MAD multiplier `k`).
+
+### Measurement validity and controls
+- **Cache-hit contamination:** every access (aggressor and probe) is preceded by `discard.global.L2` on that same address, matching the existing codebase's convention (`simple_hammer_kernel`, `refresh_probe_kernel`) for forcing a DRAM round-trip rather than an L2 hit.
+- **False positives:** explicitly measured (Stage B) rather than assumed; report this rate alongside any Stage C result, and treat any single-trial detection as inconclusive if the false-positive rate from Stage B is non-trivial.
+- **GPU clock/power-state variation:** `nvidia-smi --query-gpu=clocks.sm,temperature.gpu,pstate` is sampled once immediately before each trial launches and recorded in `trials.csv`; this is a point-in-time snapshot, not a continuous trace during the (sub-second to few-second) trial itself — a clock/pstate transition mid-trial would not be visible in this column.
+- **Background GPU workloads / memory-controller queueing / GPU scheduling:** not independently controlled for; run with no other GPU workload active, and treat any result as specific to this GPU/driver/WSL2 configuration.
+- **Timer resolution/overhead:** uses the same `clock64()` + `toNS()` (device-clock-rate-based) conversion as the rest of this codebase; this has the same limitations already noted elsewhere (assumes a stable clock rate for the duration of the run).
+- **WSL2-related variability:** this entire experiment, like the rest of this session's work, runs under WSL2; the earlier `tREFI / refresh-sync delay sweep` subsection above already found a negative result that has not been cross-validated on bare-metal Linux, and the same caveat applies here — a non-WSL2 run is a natural follow-up before drawing strong conclusions.
+
+### Limitations
+- Row-set index adjacency/distance is not verified physical adjacency (see "What's directly observable vs. inferred" above).
+- Only bank 0 (the bank backing `results/row_sets/ROW_SET_0.txt`) has been tested.
+- The threshold is derived once per experiment run from a small number of control trials; with too few control trials, MAD can be underestimated, inflating the measured false-positive rate (this was observed directly in development smoke-testing with only 2 control trials) — use enough `--control-trials`/`--fp-trials` to get a stable estimate before trusting Stage C results.
+- `N_eff` resolution is coarser at higher pressure levels: detection can only be localized to within one `burst_size` of aggressor accesses, so a trial at `burst_size=64` has up to 64x worse activation-count resolution than `burst_size=1`.
+- No results from this module have been collected and reported yet in this document — the code has only been smoke-tested (small trial counts) to confirm the pipeline runs end-to-end and produces sane output; a full run with the default trial counts has not yet been performed or analyzed.
+
+### Multi-warp mode (`interference_probe_mw`)
+The single-thread executable (`interference_probe`, `<<<1,1>>>`) is unchanged and remains the baseline. `interference_probe_mw` (`src/re_gddr/interference_probe_mw_main.cu`) adds concurrent pressure while keeping the same row set, aggressor/probe rows, `discard.global.L2` + `ld` + `clock64()` timing idiom and detection rule.
+
+**Kernel architecture:** one block of `32*(A+1)` threads. Warps `0..A-1` are aggressors (the first `--threads-per-warp` lanes of each are active; thread `g` hammers `agg[(g + issued + h) % num_agg]`). Warp `A` is the dedicated probe warp: lane 0 performs the timed access to the probe row, other lanes wait at `__syncwarp()`.
+
+**Synchronization:** the only `__syncthreads()` is at kernel entry (a start gate); there are no barriers afterwards, so aggressors are never stalled by probing. Stopping uses a device-scope `cuda::atomic_ref` flag (release store / acquire load) set by the probe warp on *every* exit path (detected, max rounds, deadline). Aggressors check it once per burst and also have a `clock64` watchdog, so all warps terminate even if the probe warp exits unexpectedly.
+
+**Access counting:** each aggressor thread publishes its cumulative issued-access count (relaxed atomic) once per burst; after each timed probe (outside the timed window) the probe warp sums the counters. `activation_count` / `N_eff` is therefore *aggressor accesses issued*, lagging by up to one burst per thread. It is **not** an exact DRAM ACT count (with a small `num_agg`, many threads share rows, so true ACTs are likely lower).
+
+**Controls:** `burst_size=0` keeps the identical geometry (same warps and probe warp) but aggressors issue no memory accesses (they `__nanosleep` between flag polls, so poll rate differs slightly from pressure runs). Controls are run per aggressor-warp count, because merely adding idle warps may change probe latency.
+
+**How concurrent traffic affects probe latency:** the probe shares the memory controller, L2 and interconnect with the aggressor warps. More aggressor traffic increases queueing delay at the controller and warp-scheduling jitter on the SM, which can lengthen probe latency without any refresh-related event. A latency rise therefore does not by itself indicate REF/RFM; compare against the matching per-level control, and note that detection times in multi-warp runs may reflect queueing instead.
+
+**Outputs:** the CSV has extra columns `mode` (`single_thread` / `multi_warp`), `agg_warps`, `threads_per_warp`, `termination` and `agg_accesses_total`; `summary.json` has `"mode"` and per-level `w1`, `w2`, ... entries. Plots: `mw_observed_latency_vs_time.png`, `mw_accesses_vs_time.png`, `w_eff_vs_agg_warps.png`.
+
+```bash
+python3 util/run_interference_mw_experiment.py \
+  --agg-warps-levels 1 2 4 8 --burst-size 16 --threads-per-warp 3 \
+  --control-trials 10 --fp-trials 10 --trials-per-level 10
+MPLBACKEND=Agg python3 util/plot_interference.py results/interference_mw_<timestamp>
+```
+
+Status: full 1/2/4/8 runs have been performed; see "Version 3 (multi-warp interference probe)" under "Discovery so far" for the results and their limits. Use `--rate-mode` with `util/analyze_interference_clusters.py` rather than the first-detection summary. Probe sampling rate and counter lag limit resolution, and the WSL2 caveat above applies.
