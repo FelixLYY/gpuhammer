@@ -51,6 +51,10 @@ target_link_libraries(gen_time PUBLIC re_lib)
 add_executable(gen_time_same ./re_gddr/gen_time_same_main.cu)
 target_link_libraries(gen_time_same PUBLIC re_lib)
 
+# Measure tREFI / RFM-like refresh timing on a single address
+add_executable(refresh_probe ./re_gddr/refresh_probe_main.cu)
+target_link_libraries(refresh_probe PUBLIC re_lib)
+
 add_executable(load_modifiers ./re_gddr/load_modifiers_main.cu)
 target_link_libraries(load_modifiers PUBLIC re_lib)
 
