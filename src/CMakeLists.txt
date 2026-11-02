@@ -55,6 +55,20 @@ target_link_libraries(gen_time_same PUBLIC re_lib)
 add_executable(refresh_probe ./re_gddr/refresh_probe_main.cu)
 target_link_libraries(refresh_probe PUBLIC re_lib)
 
+# Measure the effective hammering window (W_eff/N_eff) before the first
+# candidate REF/RFM-related latency interference, across activation-pressure
+# levels (burst_size argument; 0 = control/baseline mode)
+add_executable(interference_probe ./re_gddr/interference_probe_main.cu)
+target_link_libraries(interference_probe PUBLIC re_lib)
+
+# Multi-warp variant: concurrent aggressor warps plus a dedicated probe warp
+add_executable(interference_probe_mw ./re_gddr/interference_probe_mw_main.cu)
+target_link_libraries(interference_probe_mw PUBLIC re_lib)
+
+# Two-bank control: bank mapper + multi-warp probe in one allocation
+add_executable(interference_bank_control ./re_gddr/interference_bank_control_main.cu)
+target_link_libraries(interference_bank_control PUBLIC re_lib)
+
 add_executable(load_modifiers ./re_gddr/load_modifiers_main.cu)
 target_link_libraries(load_modifiers PUBLIC re_lib)
 
