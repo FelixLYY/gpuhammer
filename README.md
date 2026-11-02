@@ -152,6 +152,109 @@ cd ./src/out/build
 make
 ```
 
+### Experimental same-allocation mapping
+
+`same_allocation_map` keeps one CUDA allocation alive while it discovers
+candidate bank references, scans each reference twice, and groups the first
+scan's offsets into candidate rows. The experiment is heuristic: candidate
+banks and row groups are not independently verified, and the five-recent-row
+search can miss matches. A low-latency pair is not proof of a shared row.
+
+Build the target and run from the repository root, with the CUDA environment
+activated:
+
+```bash
+cmake -S src -B src/out/build
+cmake --build src/out/build --target same_allocation_map -j4
+mkdir -p results
+OUT="results/same_allocation_$(date +%Y%m%d_%H%M%S)"
+src/out/build/same_allocation_map \
+  4294967296 33554432 15 256 24 2 2097152 "$OUT" \
+  2>&1 | tee "$OUT.log"
+```
+
+The arguments are allocation size, scan range, timing iterations, byte step,
+threshold in nanoseconds, maximum candidate-bank count, reference-discovery
+range, and a new or empty output directory. Ensure enough free VRAM before
+running. Discovery can return fewer than the maximum; it does not establish the
+total bank count. The scan range must not exceed the allocation size.
+
+`banks.txt` lists reference/partner offsets. Each reference has two conflict
+files, a candidate-row file, and an uncertainty file containing offsets the
+row classifier could not decide. The log reports scan overlap, same-address
+baseline spikes, a partner retest, and cross-reference measurements. The
+partner was selected by this experiment and is not an independent positive
+control; cross-reference measurements are not verified negative controls.
+Repeat the whole command with fresh allocations to assess stability. Raw
+offsets from separate processes need not describe the same physical placement.
+
+**Optional same-allocation hammering.** Two more arguments can be appended:
+`HAMMER_ITERATIONS` (number of hammer kernel iterations, 0 or omitted disables
+hammering) and `NUM_VICTIMS` (double-sided-hammer victim-row count, default 1
+when omitted). When enabled, after each reference's rows are grouped, the tool
+picks a victim row near the middle of that reference's candidate rows (keeping
+only groups with >= 8 members, the same cutoff `verify_all_content` uses),
+derives its two immediate-neighbor aggressor rows, and hammers them with the
+project's existing `start_simple_hammer` kernel — all still inside the one
+live allocation, so the addresses hammered are guaranteed to be the same
+physical rows just discovered (no cross-process placement risk). Results are
+written to `hammer_<reference>.txt` (victim/aggressor row indices, elapsed
+time, and whether `verify_all_content` observed a bit flip) and echoed to the
+log:
+
+```bash
+src/out/build/same_allocation_map \
+  4294967296 33554432 15 256 24 2 2097152 "$OUT" \
+  2000000 1 \
+  2>&1 | tee "$OUT.log"
+```
+
+Increase `HAMMER_ITERATIONS` substantially (millions, not thousands) for a
+real attempt at triggering bit flips — the example above only verifies the
+mechanism runs end to end. If a reference has too few credible (>= 8-member)
+row groups to pick a victim with both neighbors present, hammering for that
+reference is skipped and logged as such rather than hammering an
+under-confirmed row.
+
+**Sweeping many victim rows (`SWEEP_COUNT`, `STOP_ON_FLIP`).** Discovery and
+scanning (tens of minutes for a 128 MiB range) are far more expensive than
+hammering a single row (seconds, even at millions of iterations), and each
+bank typically yields hundreds of credible rows but the default hammers only
+one of them. Two more optional arguments make a multi-hour campaign spend its
+time on many different victim rows instead of a single one: `SWEEP_COUNT`
+(distinct victim starting positions to test per reference, evenly spaced
+across that reference's credible rows; default 1) and `STOP_ON_FLIP` (`1` to
+stop testing a reference's remaining positions once a bit flip is found, `0`
+to test all `SWEEP_COUNT` positions regardless; default 0). Each attempt is
+logged separately in `hammer_<reference>.txt`, with a final `swept=<N>
+flips_found=<M>` summary line per reference:
+
+```bash
+src/out/build/same_allocation_map \
+  4294967296 33554432 15 256 24 2 2097152 "$OUT" \
+  20000000 1 30 1 \
+  2>&1 | tee "$OUT.log"
+```
+
+**Running a multi-hour campaign.** `util/run_hammer_campaign.sh` loops the
+command above with fresh allocations until a time budget elapses (not a fixed
+run count), checking free VRAM before each iteration and summarizing any bit
+flips found across all iterations at the end:
+
+```bash
+DURATION_HOURS=4 HAMMER_ITERATIONS=20000000 SWEEP_COUNT=30 STOP_ON_FLIP=1 \
+  bash ./util/run_hammer_campaign.sh 2>&1 | tee results/hammer_campaign.log
+```
+
+Key environment variables (all optional, shown with defaults): `DURATION_HOURS=4`,
+`ALLOC_GIB=5`, `RANGE_MIB=128`, `DISCOVERY_MIB=4`, `MAX_BANKS=6`, `IT=15`,
+`STEP=256`, `THRESHOLD=24`, `HAMMER_ITERATIONS=20000000`, `NUM_VICTIMS=1`,
+`SWEEP_COUNT=30`, `STOP_ON_FLIP=1`. Lower `RANGE_MIB`/`MAX_BANKS` or raise
+`SWEEP_COUNT` to shift more of the time budget toward hammering versus
+discovery. The final summary reports, per reference, how many of the
+completed iterations rediscovered it (a placement-stability signal) and lists
+every bit flip found with its iteration/reference/output directory.
+
 
 
 ## Detailed Instructions for Running GPU Rowhammer Campaign & Exploit
@@ -389,3 +492,69 @@ This is the setting that gives the lowest latency while not optimizing away our 
    ```cmake 
    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --generate-line-info -O3 -Xcicc -O1 -Xptxas -O3")
    ```
+
+## Discovery so far
+### Version 1
+- CUDA version: 12.8 (V12.8.93)
+- Driver Version: 566.07
+#### Bottom line
+##### Row size
+- Row size: ~2048 bytes, now confirmed with two independent step-size experiments on high-quality data (not just a single-run guess anymore).
+##### Rows per bank
+- Rows per bank: ~847 (credible/conservative), possibly up to ~1744 if fragmentation is resolved — a big step up from "unmeasurable" to a concrete, defensible number.
+   - Scale that to the whole card: about 16k–23k rows per bank over 8 GiB, if the bank's addresses are spread across all of memory.
+   - Data quality is bank/reference-dependent — some references (0 at step128/512) give noisy, low-jaccard data while others (256, 2048) are clean. This matches what we saw in the earlier hammer campaign and reinforces that per-reference reliability should be checked (via jaccard/partner-retest) before trusting any one reference's numbers.
+- On 6GiB allocation with a 5GiB scan range
+   - about 15,159 row-equivalents in union of 121,272 offsets
+   - intersection corresponds to about 5,750 row-equivalents
+##### 256-byte block 
+- 128-byte step on 3GiB of 4GiB allocation
+   - 2 sampled addresses in many 256-byte blocks are in the same inferred row and bank
+   - 2,032 candidate offsets per run, with scan Jaccard 1.0.
+   - 1,016 aligned 256-byte blocks per run had both samples (x and x+128) accepted and assigned to the same inferred row group
+   - The same 1,016 block offsets were found in both runs (Jaccard 1.0).
+- Tested: 1,015 stable 256-byte blocks, with every byte offset (x+0 through x+255) checked, on 32 MiB 
+   - Result: all 259,840 offsets passed
+      - conflicted with the bank reference, so it is in the same bank, and showed no conflict with the block's first byte, so it is in the same row as the block
+- Tested: 3 runs on the 1 GiB range
+   - contiguous-256-byte-block-maps-to-one-row-one-bank finding hold at 1,000 sampled blocks spread across a full 1 GiB range, repeated independently 3 times, with perfect consistency every time
+### Version 2
+- CUDA version: 12.8 (V12.8.93) from `nvcc --version`
+- Driver Version: 615.78.05 from `nvidia-smi` in WSL (KMD / Windows host driver 617.42)
+- GPU: NVIDIA GeForce RTX 4060 Laptop GPU; same tool (`same_allocation_map`) and parameters as Version 1, rerun after the driver update
+- Measurement quality is much better than Version 1: scan Jaccard is 0.99–1.00 (was ~0.33–0.44 on the noisy Version 1 runs), and bank 0 is rediscovered with the same partner (`369664`) in every run
+#### Bottom line
+##### Row size
+- Row size: 2048 bytes (2 KiB), confirmed by varying the step on a 32 MiB range (4 GiB allocation). Group size scales inversely with step, so `step x group size` is 2048 B in all six runs:
+
+   | step | reference | scan Jaccard | modal group size | step x group size |
+   |---|---|---|---|---|
+   | 128 | 0 | 1.000 | 16 (127 of 127 groups) | 2048 B |
+   | 128 | 256 | 0.990 | 16 (124 of 127) | 2048 B |
+   | 256 | 0 | 0.997 | 8 (126 of 127) | 2048 B |
+   | 256 | 256 | 0.991 | 8 (125 of 127) | 2048 B |
+   | 512 | 0 | 1.000 | 4 (127 of 127) | 2048 B |
+   | 512 | 1024 | 0.994 | 4 (127 of 127) | 2048 B |
+##### Rows per bank
+- Test: 5 GiB allocation, 1 GiB scan range, step 256, one bank (reference 0), scan Jaccard 0.997
+   - union 32,760 offsets, intersection 32,670 offsets
+   - 4,094 row groups, of which 4,072 have exactly 8 members (a full 2 KiB row)
+   - 32,760 / 8 = about 4,095 rows of this bank per GiB
+- Extrapolated to the full 8 GiB card: about 32,700 rows per bank, assuming the bank's rows are spread evenly over all of memory. This is a linear extrapolation from a 1 GiB window, not a measurement
+- The Version 1 estimates (847 to 1,744 rows per GiB, and about 15,000 rows over 5 GiB) came from a noisy classifier and should not be used
+##### 256-byte block 
+- Test: 6 GiB allocation, 1 GiB scan range, step 128, 3 independent runs, 1,000 stable blocks each, every byte offset (x+0 through x+255) checked
+   - Each offset must conflict with the bank reference (same bank) and must not conflict with the block start (same row)
+
+   | run | scan Jaccard | blocks fully consistent | offsets consistent |
+   |---|---|---|---|
+   | 1 | 1.0000 | 1000 / 1000 | 256,000 / 256,000 |
+   | 2 | 1.0000 | 1000 / 1000 | 256,000 / 256,000 |
+   | 3 | 0.9999 | 1000 / 1000 | 256,000 / 256,000 |
+
+   - All 4,095 row groups in each run have exactly 16 members at 128-byte steps
+- Observation: a 2 KiB row is made of eight separate 256-byte blocks. Each block is contiguous, with every tested byte in the same row and bank, but the eight blocks are scattered across the address space rather than adjacent
+##### Limits
+- Only bank 0 was checked at the block level, and only a 1 GiB window of the 8 GiB card was scanned
+- The timing probe cannot separate bytes within one 32-byte DRAM sector, so "every byte" means "every sector"
+- The number of banks is not measured: the tool only reports the `MAX_BANKS` it was asked to find
