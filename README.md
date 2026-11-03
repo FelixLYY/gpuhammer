@@ -119,6 +119,83 @@ This command will run the following steps:
 
 If a run script is supposed to generate a figure (Figures 2, 5, 6, 8, 10, 11, 12), it is stored in the respective folders: `./results/fig*` . 
 
+### RTX 4060 Laptop GPU Fig. 10-style delay sweep
+
+Run `bash run_fig10_4060.sh` from the repository root in the CUDA/WSL
+environment. It is separate from `run_fig10.sh`, so the original artifact
+scripts and their results are unchanged. The new runner uses
+`results/row_sets/ROW_SET_0.txt` (4,072 discovered 2 KiB rows, 256-byte step),
+a 5 GiB allocation, and row-set index 2,000. It sweeps 0--64 inserted delay
+adds for 10,000 hammering iterations and saves raw files plus PDFs/PNGs under a
+timestamped `results/fig10_4060_<timestamp>/` directory.
+
+The one-thread-per-warp series (`8x1`, `12x1`, `16x1`, `24x1`) reproduces the
+Fig. 10 multi-warp scaling dimension. The additional configurations (`12x2`,
+`8x3`, `6x4`) vary threads per warp. Each configuration uses one aggressor row
+per active worker (`warps * threads_per_warp`); this varies the number of
+aggressor rows across the series, as in the original sweep. The `8x3` case
+matches the 24-row geometry used in the RTX 4060 interference discovery. The
+x-axis is the delay-loop addition count; each data point is total kernel time
+divided by 10,000 iterations, not a separately timed individual round. This
+experiment measures timing response to the inserted delay; it does not
+identify refresh behavior. It has not been run as part of this change.
+
+#### Observed plateaus in the 4060 delay sweep
+
+In `results/fig10_4060_20261102_130035` (one launch per delay, 0-64 adds, ns
+per round on the plotted scale), five of the seven curves show a short flat
+step instead of the otherwise steady rise (about 27 cycles per added
+dependent addition, which matches the add loop timed alone):
+
+| config | plateau delays | ns/round on the plot |
+|---|---|---|
+| 16 warps x 1 thread | 49-54 | 1333, 1340, 1344, 1345, 1346 |
+| 12 warps x 1 thread | 58-62 | 1342, 1344, 1345, 1346 |
+| 12 warps x 2 threads | 51-54 | 1343, 1345, 1345, 1345 |
+| 6 warps x 4 threads | 56-58 | 1345, 1345, 1345 |
+| 8 warps x 3 threads | 54-56 | 1337-1344 (weak) |
+| 8 warps x 1 thread | none | rises past 1300 to 1428 |
+| 24 warps x 1 thread | none | steady climb |
+
+The flat level, about 1345 on the plotted scale, is the same in every
+configuration where it appears, so it does not depend on warp or thread count;
+the delay at which it starts moves with the configuration. During the step the
+per-round time stays fixed while the inserted delay grows. This is consistent
+with a fixed minimum round time that absorbs some of the delay, but it is only
+suggestive: each point is one launch, the steps are 3-5 delays wide, two
+configurations show none, and clock state was not logged per point. It does not
+identify a refresh interval; any fixed latency (fence, queueing, a periodic
+stall) would look the same. The next check is to repeat these configurations
+with `sync_delay_precise`, which records the effective clock and repeats.
+
+![1 thread per warp: 8, 12, 16, 24 warps](docs/images/fig10_4060_1thread.png)
+
+![k warps x m threads per warp](docs/images/fig10_4060_kwarps_mthreads.png)
+
+(Both plots use the old fixed-clock ns axis from `results/fig10_4060_20261102_130035`.)
+
+#### More precise time per round (`sync_delay_precise`)
+
+`sync_delay` converts `clock64` cycles to ns with `deviceProp.clockRate`, the
+maximum boost clock (1.89 GHz here). `sync_delay_precise` (run with
+`bash run_delay_precise_4060.sh [WARPS] [THREADS] [REPEATS] [MAX_DELAY] [PERIOD]`,
+summary by `util/analyze_delay_precise.py`) times the same kernel body with
+`clock64` and `%globaltimer` in one launch, discards one warm-up launch per
+delay value, and writes one CSV row per repeat with the effective SM clock
+(cycles/ns). `PERIOD=0` skips the memory access and times the addition loop
+alone. Output goes to `results/delay_precise_<timestamp>/`.
+
+Smoke test only (8 warps x 1 thread, delays 0-3, 3 repeats; not a sweep):
+the effective SM clock was 2.62 GHz, not 1.89 GHz, so ns values from
+`sync_delay` are probably overstated by about 1.4x for that clock state (the
+earlier run's actual clock was not logged, so this is an inference). Period 1
+gave about 321 ns/round at delay 0, with one outlier launch at 2.0 GHz and
+about 510 ns, so repeats matter. With period 0 the loop cost about 28 cycles
+(about 10.7 ns) per inserted addition plus about 96 cycles fixed overhead per
+round; one "addition" is therefore a slow, unrolled-loop iteration, not one
+ALU instruction. The SASS has not been inspected, and the pressure on the
+bank is still requested accesses, not exact activations.
+
 The results of the campaign `run_t1_t3.sh` are stored in `./results/campaign` and the respective tables (Table 1 and Table 3) are in `./results/campaign/t1.txt` and `./results/campaign/t3.txt`. 
 
 The results of the exploit (Figure 13 and Table 4) are in `./results/fig13_t4/fig13.pdf` and`./results/fig13_t4/t4.txt`
@@ -601,11 +678,17 @@ Two-bank control (`interference_bank_control`, `util/analyze_bank_control.py`): 
 | diffbank | 0.022 [0.000-0.075] |
 | samerow | 0.76 [0.64-0.82] |
 
-The effect needs aggressor rows in the same bank as the probe: different-bank rows with identical traffic are indistinguishable from idle. Caveats: a 3-trial smoke run on a different allocation gave the same samebank/diffbank pattern (20.4 vs 0.03) but a much larger samerow rate (44), so the same-row control is NOT consistent across allocations and its row grouping needs checking; bank membership is still a timing-based candidate assignment; one 10-trial run per allocation. This supports "same-bank row-switching contention", not REF/RFM.
+The effect needs aggressor rows in the same bank as the probe: different-bank rows with identical traffic are indistinguishable from idle. Caveats: a 3-trial smoke run on a different allocation gave the same samebank/diffbank pattern (20.4 vs 0.03) but a much larger samerow rate (44); samerow p50 was 577–580 ns and p99 1,130–1,139 ns in all three trials, so this was not a single-trial outlier. In the 10-trial `results/bank_control_235824` run, samerow p50 was 352 ns in every trial and p99 ranged from 580–596 ns; its cluster-rate median was 0.76/ms [0.62–0.82]. The discrepancy remains unresolved. The older runs may have grouped merged rows as one row; the current source restricts candidates to groups of exactly 8 offsets, but those samples cannot verify the change. Only these two allocations are available, not the requested four-allocation comparison. Bank membership is still a timing-based candidate assignment. This supports "same-bank row-switching contention", not REF/RFM.
 
-Row-definition check (UNCOMPILED, UNTESTED follow-up): in the saved `results/bank_control_235824/rows_bank0.txt`, 506 of 507 row groups hold 9 or more offsets and only one holds exactly 8 (a full 2 KiB row at step 256). The first version of `interference_bank_control` accepted any group of at least 8 offsets as a "row", so in that run the `samerow` control (and the samebank/diffbank row choice) may have used merged groups rather than single rows. This is a likely but unconfirmed cause of the inconsistent `samerow` rate. `interference_bank_control` now accepts only groups of exactly 8 offsets and writes the group-size histogram to `layout.txt` (`mapping` lines, shown by `analyze_bank_control.py`). The edit has not been compiled or run: the compile check and a smoke run were not executed (declined/not approved), so treat the code change as unverified and the 235824 `samerow` number as unreliable. Raw data is unchanged.
+Row-definition check: in the saved `results/bank_control_235824/rows_bank0.txt`, 506 of 507 row groups hold 9 or more offsets and only one holds exactly 8 (a full 2 KiB row at step 256). The first version of `interference_bank_control` accepted any group of at least 8 offsets as a "row", so in that run the `samerow` control (and the samebank/diffbank row choice) may have used merged groups rather than single rows. This is a plausible, unconfirmed cause of the discrepancy. The current `interference_bank_control` source accepts only groups of exactly 8 offsets and writes the group-size histogram to `layout.txt` (`mapping` lines, shown by `analyze_bank_control.py`). The target compiled and linked in WSL, but the build emitted a clock-skew warning. The saved samples predate this change. Raw data is unchanged.
 
-Distribution analysis (`util/analyze_bank_control_dist.py <dir> [--plot]`, UNTESTED: written but never executed): pooled percentiles, MAD and stall counts, 50 ns histogram, per-trial cluster rate with a 95% bootstrap CI over trials, probes per cluster, and an optional ECDF plot. The threshold comes from idle samples only and is never tuned per condition. The CI covers trial-to-trial variation within one allocation only, not between allocations.
+First run with the exact-8 filter and the repeat wrapper (`bash util/run_bank_control_repeats.sh 1 2`, 1 allocation x 2 trials, `results/bank_control_repeats_20261102_012508/alloc1`; user-run): bank 0 has 511 groups, 506 of exactly 8 offsets (others 1:1, 4:1, 5:1, 7:2); bank 1 has 509, 504 of exactly 8. So with the filter, nearly all groups are single 2 KiB rows. The mapper's pair check agrees with the bank assignment (samebank 24/24 conflict, diffbank 24/24 no conflict). Idle-only threshold 736 ns. Cluster rate median [range over 2 trials], clusters/ms: idle 0.000, samebank 24.7 [15.6-33.8], diffbank 0.022, samerow 45.5 [45.1-46.0]. Latency p50/p99 (ns): idle 368/465, diffbank 374/478, samerow 575/1121, samebank 1017/1545. Samebank shifts most of the latency distribution (not just rare spikes), so cluster counts understate it; diffbank matches idle. Samerow is again above idle and its cluster rate exceeds samebank's, with mostly 1-2 probe clusters (samebank 5/20). The merged-row explanation for the low samerow in `bank_control_235824` is therefore not supported (that run's log was not inspected after the change); the samerow behaviour is unexplained. One hypothesis, untested: the 24 samerow pointers cycle 8 blocks of one row, so they put heavy request pressure on one bank even without row switching. Idle trial 0 p50 (304 ns) differs from trial 1 (371 ns), possibly a clock/power-state difference; check the saved clock logs. Two trials in one allocation is a smoke test, not replication; the distribution analyzer and repeat summary executed correctly in it.
+
+Distribution analysis (`util/analyze_bank_control_dist.py <dir> [--plot]`): pooled percentiles, MAD and stall counts, per-trial p50/p99/p99.9 and maximum, a 50 ns histogram, per-trial cluster rate with a 95% bootstrap CI over trials, probes per cluster, and an optional ECDF plot. On `results/bank_control_235824`, the idle-only threshold is 670 ns; pooled p99 is 478 ns idle, 1,605 ns samebank, 449 ns diffbank, and 588 ns samerow. Same-row shifts latency modestly and consistently in this allocation, but that does not settle the earlier cluster-rate discrepancy. The threshold is never tuned per condition. The CI and per-trial table cover variation within one allocation only, not between allocations; requested accesses are not exact DRAM activations, and latency spikes do not identify REF/RFM.
+
+Fresh-allocation comparison: after completing all allocations, `util/run_bank_control_repeats.sh` now runs `util/analyze_bank_control_repeats.py <session-dir>`, passing the requested allocation and trial counts so incomplete output is flagged. The analyzer also accepts multiple existing allocation directories directly, e.g. `util/analyze_bank_control_repeats.py results/bank_control_smoke_235112/alloc1 results/bank_control_235824/alloc1 --expected-allocations 2 --expected-trials 3`. It keys summaries by full directory path and displays the parent/session plus allocation name, so repeated names such as `alloc1` from different sessions remain separate replication units. This read-only summary reports per-allocation median cluster rates for idle/samebank/diffbank/samerow and an across-allocation median/range. It derives each allocation's threshold from that allocation's idle samples with the unchanged rule above and reports how many comparable allocations show `samebank > idle` and `samebank > diffbank`. The allocation is the replication unit; missing trial files, a short condition, and an incomplete allocation count are surfaced. The runner records timestamped before/after clock-snapshot markers in `session.log` alongside the per-allocation `nvidia-smi` CSVs, improving their correlation with the allocation logs (these are allocation-level snapshots, not per-trial clock measurements). This is descriptive evidence only, not a significance test or proof of a physical mechanism. It does not repair the missing fourth-allocation data: the repeat runner still needs to be run with approval, and all per-trial CSVs remain the source data.
+
+Analyzer regression test: `python util/test_analyze_bank_control_repeats.py` creates temporary synthetic CSVs for two sessions each named `alloc1`; it checks that both allocations remain separately labeled and counted. The fixture is synthetic bookkeeping validation only, not GPU evidence.
 
 Timing and synchronization review of `interference_probe_mw_kernel` (code reading only; nothing measured):
 - **Clock units.** Latencies are `clock64()` cycles converted to ns with a fixed clock rate (`toNS` uses the maximum clock; the host uses `cudaDeviceProp.clockRate`). If the SM clock changes (DVFS/P-state, laptop power limits), ns values scale with it while DRAM timing does not. Cluster thresholds in ns are therefore only comparable within a run and between conditions run back to back; record SM clock/P-state per run.
@@ -617,6 +700,8 @@ Timing and synchronization review of `interference_probe_mw_kernel` (code readin
 - **Not validated:** barrier-free stop-flag latency, aggressor throughput scaling with warp count, and the clock-rate assumption. A suggested check is a run that logs `clock64` against `globaltimer` per round to expose clock changes within a run.
 
 Idle-probe periodicity: idle probes show regular-looking spikes whose apparent gap changes with the probe round time (aliasing of an unknown faster phenomenon). A Lomb-Scargle search (`util/analyze_probe_lombscargle.py`) on 6 idle runs with jittered probe spacing (`probe_jitter_ns=3000`) found no period above the shuffled-null 99.9th percentile (best 1.1x, 0.5-200 us). The earlier regularity is therefore best treated as a sampling artifact; no period is identified.
+
+Additional offline check: applying `util/analyze_probe_periodicity.py` at its default 1.2x-file-median event ratio to the 20 `mw_baseline_w8_*.csv` files in `results/interference_mw_20261101_221202` and `results/interference_mw_20261101_224456` (zero-pressure controls with sleeping aggressor warps, not a standalone probe kernel) gives 905 merged events/file median, gap p10/p50/p90/p99 of 34.7/53.6/139.0/291.4 us, and averaged periodogram peaks at 17.4 us (19.4x median power) and 8.7 us (11.5x). But per-file strongest peaks split between 6.6 us (9/20 files) and roughly 17–18 us (11/20), so the averaged 17.4 us peak is not consistently dominant across files. The periodogram has no shuffled-label null; these fixed-cadence peaks are exploratory, not evidence of one stable period or its cause. The previously reported jittered Lomb-Scargle result is not reproducible from raw files currently present in `results`; recover those CSVs before treating that earlier result as independently verified. Resolve the discrepancy with jittered and fixed-cadence runs using matched launch geometry; do not infer REF/RFM from the peaks.
 Caveats: the roughly 740 ns threshold hides smaller deviations; one run set per condition; WSL2 adds noise.
 
 ## Effective Interference Window (REF/RFM) Experiment

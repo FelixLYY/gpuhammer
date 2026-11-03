@@ -81,6 +81,10 @@ add_executable(sync_delay ./hammer/synchronization.cu)
 target_link_libraries(sync_delay PUBLIC hammer_lib)
 target_link_libraries(sync_delay PRIVATE Threads::Threads)
 
+add_executable(sync_delay_precise ./hammer/synchronization_precise.cu)
+target_link_libraries(sync_delay_precise PUBLIC hammer_lib)
+target_link_libraries(sync_delay_precise PRIVATE Threads::Threads)
+
 add_executable(mt_sync_delay ./hammer/synchronization_multi_thread.cu)
 target_link_libraries(mt_sync_delay PUBLIC hammer_lib)
 target_link_libraries(mt_sync_delay PRIVATE Threads::Threads)

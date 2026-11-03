@@ -9,6 +9,7 @@ rates):
   * pooled probe-latency percentiles (p50/p90/p99/p99.9/max), median and MAD,
     with host-scale stalls (>= 100 us) counted separately and excluded;
   * latency histogram counts in fixed 50 ns bins (300..1500 ns);
+  * per-trial latency percentiles, so pooling cannot hide trial variation;
   * per-trial cluster rate: median with a 95% bootstrap CI over trials, plus
     the pooled cluster size distribution (probes per cluster);
   * --plot writes ecdf.png (log-x ECDF per condition) next to the samples.
@@ -49,8 +50,9 @@ def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     d = Path(args[0])
     s = d / "samples"
-    per = {c: [lats(p) for p in sorted(s.glob(f"{c}_*.csv"))] for c in CONDS}
-    pool_idle = [x for t in per["idle"] for x in t if x < STALL_NS]
+    per = {c: [(p, lats(p)) for p in sorted(s.glob(f"{c}_*.csv"))]
+           for c in CONDS}
+    pool_idle = [x for _, t in per["idle"] for x in t if x < STALL_NS]
     if not pool_idle:
         sys.exit("no idle samples")
     thr = max(q(pool_idle, 0.999), 2 * st.median(pool_idle))
@@ -60,7 +62,7 @@ def main():
           f"{'max':>6} {'MAD':>4} {'stalls':>6}")
     hist = {}
     for c in CONDS:
-        allv = [x for t in per[c] for x in t]
+        allv = [x for _, t in per[c] for x in t]
         v = [x for x in allv if x < STALL_NS]
         if not v:
             continue
@@ -74,6 +76,18 @@ def main():
             h[0 if x < BINS[0] else min(len(BINS), (x - BINS[0]) // 50 + 1)] += 1
         hist[c] = h
 
+    print("\nPer-trial latency percentiles (ns; host stalls excluded)")
+    print(f"{'cond':9} {'trial':16} {'n':>7} {'p50':>5} {'p99':>5} "
+          f"{'p99.9':>6} {'max':>6} {'stalls':>6}")
+    for c in CONDS:
+        for path, allv in per[c]:
+            v = [x for x in allv if x < STALL_NS]
+            if not v:
+                continue
+            print(f"{c:9} {path.stem:16} {len(v):7d} {q(v, .5):5.0f} "
+                  f"{q(v, .99):5.0f} {q(v, .999):6.0f} {max(v):6d} "
+                  f"{len(allv) - len(v):6d}")
+
     print("\nHistogram (fraction of probes; first bin = <300 ns, last = >=1500 ns)")
     print(f"{'bin_ns':>8} " + " ".join(f"{c:>9}" for c in hist))
     for i in range(len(BINS) + 1):
@@ -85,7 +99,7 @@ def main():
           "over trials], pooled probes/cluster p50/p90")
     for c in CONDS:
         rates, sizes = [], []
-        for p in sorted(s.glob(f"{c}_*.csv")):
+        for p, _ in per[c]:
             cl, _, ms = analyze_trial(p, thr, STALL_NS)
             if ms > 0:
                 rates.append(len(cl) / ms)
@@ -103,7 +117,7 @@ def main():
         import matplotlib.pyplot as plt
         fig, ax = plt.subplots(figsize=(7, 4.5))
         for c in CONDS:
-            v = sorted(x for t in per[c] for x in t if x < STALL_NS)
+            v = sorted(x for _, t in per[c] for x in t if x < STALL_NS)
             if v:
                 step = max(1, len(v) // 4000)
                 ax.plot(v[::step], [i / len(v) for i in range(0, len(v), step)],
