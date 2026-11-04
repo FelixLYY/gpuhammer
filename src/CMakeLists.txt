@@ -61,6 +61,8 @@ target_link_libraries(refresh_probe PUBLIC re_lib)
 add_executable(interference_probe ./re_gddr/interference_probe_main.cu)
 target_link_libraries(interference_probe PUBLIC re_lib)
 
+add_executable(row_interference_trace ./re_gddr/row_interference_trace.cu)
+
 # Multi-warp variant: concurrent aggressor warps plus a dedicated probe warp
 add_executable(interference_probe_mw ./re_gddr/interference_probe_mw_main.cu)
 target_link_libraries(interference_probe_mw PUBLIC re_lib)

@@ -174,6 +174,40 @@ with `sync_delay_precise`, which records the effective clock and repeats.
 
 (Both plots use the old fixed-clock ns axis from `results/fig10_4060_20261102_130035`.)
 
+##### Repeat at 6 GiB (`results/fig10_4060_20261102_202153`)
+
+The sweep was repeated with a 6 GiB allocation (same row set, `ROW_SET_0.txt`,
+discovered in a 5 GiB allocation; one launch per delay; same plotted ns scale).
+The flat step reproduced in all seven configurations at the same level, 1345 on
+the plotted scale (about 2540 cycles per round at the assumed 1.89 GHz):
+
+| config | delays at 1345 |
+|---|---|
+| 8 warps x 1 thread | 59-63 |
+| 12 warps x 1 thread | 54-58 |
+| 16 warps x 1 thread | 50-53 |
+| 12 warps x 2 threads | 49-51 and 53-55 |
+| 8 warps x 3 threads | 50-55 |
+| 6 warps x 4 threads | 54-58 |
+| 24 warps x 1 thread | 42 (single point; none at 5 GiB) |
+
+After the step each curve resumes rising at about 27 cycles per added addition.
+
+Observation (my reading of the numbers, not tested): most curves also contain
+shorter flat runs near 672, 896 and about 1076 on the plotted scale (for
+example 672, 672, 672 in 8x1 and 896, 897, 897, 897 in 16x1). 448, 672, 896 and
+1344 are 2, 3, 4 and 6 multiples of 224 (about 423 cycles at 1.89 GHz), so the
+per-round time may be quantized in steps of that size rather than stalled at
+one fixed value; 1076 does not fit that pattern. Clock state was not logged in
+either run, and a flat run is not evidence of refresh behavior: any
+fixed-granularity latency (fence, queueing, a periodic stall) would look the
+same. `sync_delay_precise` (above) is the check, since it repeats each point and
+records the effective clock.
+
+![6 GiB: 1 thread per warp](docs/images/fig10_4060_6gib_1thread.png)
+
+![6 GiB: k warps x m threads per warp](docs/images/fig10_4060_6gib_kwarps_mthreads.png)
+
 #### More precise time per round (`sync_delay_precise`)
 
 `sync_delay` converts `clock64` cycles to ns with `deviceProp.clockRate`, the
@@ -441,6 +475,12 @@ This step helps to obtain the exact delay to be added to synchronize the aggress
 bash ./util/run_delay.sh
 ```
 
+For the RTX 4060 Laptop GPU, use `util/run_delay_4060.sh` instead. It is the same script with the row-set, allocation size, and delay range adapted to this card: bank 0 (`ROW_SET_0.txt`, the 4,072 full 2 KiB row groups), a 6 GiB allocation (consistent with the rest of this session's 4060 runs), and `min_delay`/`max_delay` widened to 0-1999 loop-iteration units (about 15 ns/unit, comfortably spanning the standard GDDR6 tREFI candidates of 1950/3900/7800 ns). Run it the same way:
+
+```bash
+bash ./util/run_delay_4060.sh
+```
+
 You can visualize the result by running 
 ```bash
 # Example usage:
@@ -619,6 +659,36 @@ This is the setting that gives the lowest latency while not optimizing away our 
    - 32,760 / 8 = about 4,095 rows of this bank per GiB
 - Extrapolated to the full 8 GiB card: about 32,700 rows per bank, assuming the bank's rows are spread evenly over all of memory. This is a linear extrapolation from a 1 GiB window, not a measurement
 - The Version 1 estimates (847 to 1,744 rows per GiB, and about 15,000 rows over 5 GiB) came from a noisy classifier and should not be used
+
+**Exact command used to build the conflict set / row set for this GPU
+(`results/row_sets/ROW_SET_0.txt`).** The generic two-step `conf_set`/`row_set`
+tasks from `util/run_timing_task.py` each spin up their own CUDA allocation,
+so addresses discovered by one are not guaranteed to still be valid for the
+other on this card. Instead we used `same_allocation_map`, which keeps a
+single allocation alive across discovery, scan, and row-grouping:
+
+```bash
+cmake -S src -B src/out/build
+cmake --build src/out/build --target same_allocation_map -j4
+
+OUT="results/rows_per_bank_$(date +%Y%m%d_%H%M%S)"
+mkdir -p "$OUT"
+src/out/build/same_allocation_map \
+  5368709120 1073741824 15 256 24 1 2097152 "$OUT" \
+  2>&1 | tee "$OUT.log"
+```
+
+Arguments (positional): `size=5368709120` (5 GiB allocation), `range=1073741824`
+(1 GiB scan range), `it=15` (timing iterations), `step=256` (byte step),
+`threshold=24` (ns conflict cutoff), `max_banks=1`, `ref_discovery_range=2097152`,
+`out_dir=$OUT`. This writes the raw conflict/row-grouped set to `$OUT/rows_0.txt`.
+Then filter to the fully-credible 8-member (2048-byte) row groups to get the
+final row set consumed by the Step 2/Fig. 10 4060 scripts:
+
+```bash
+awk 'NF==8' "$OUT/rows_0.txt" > results/row_sets/ROW_SET_0.txt
+```
+
 ##### 256-byte block 
 - Test: 6 GiB allocation, 1 GiB scan range, step 128, 3 independent runs, 1,000 stable blocks each, every byte offset (x+0 through x+255) checked
    - Each offset must conflict with the bank reference (same bank) and must not conflict with the block start (same row)
@@ -642,6 +712,236 @@ This is the setting that gives the lowest latency while not optimizing away our 
 - Plotted `# ACTS / tREFI` against delay for all three tREFI candidates (`util/gen_plots.sh`, wrapping the README's `util/plot_delay.py`)
 - Result: no flat-lined plateau appears in any of the three plots. Note that `plot_delay.py`'s formula (`iterations * trefi / y * 24`) uses the trefi guess only as a constant multiplier, so the three plots are identical in shape and only rescaled vertically — meaning the absence of a plateau is a property of the raw timing data itself, not of a wrong trefi guess
 - Interpretation: this run found no detectable REF-synchronization signature over this delay range on this GPU/driver/WSL2 setup. This is reported as a negative/inconclusive result rather than a measured tREFI value; it has not been cross-validated against a non-WSL2 (bare-metal Linux) run, which would be a natural next step before concluding the effect is truly absent on this hardware
+- **Rerun at 6 GiB with `run_delay_4060.sh`** (`results/step2_delay_4060_20261102_205542`): same configuration (bank 0, 24 aggressors, 8 warps x 3 threads, delay 0-1999, 10,000 iterations/step), plotted with `trefi=1345` ns (the uncorrected-clock plateau value found in the Fig. 10 sweep, used here only as the constant multiplier in `plot_delay.py`'s formula, not as a validated tREFI):
+
+  ![Step 2 delay sweep, RTX 4060, trefi=1345](docs/images/step2_delay_4060_trefi1345.png)
+
+  - The curve is a smooth monotonic decay with no flat-lined region anywhere in 0-1999, reproducing the earlier negative result
+  - The raw per-delay cycle counts are about 7-8% higher throughout this rerun than the original Nov 1 run (`results/step2_delay_prev_20261101/`) — consistent with this session's other finding that the effective SM clock drifts by a few percent between launches, rather than any change in the synchronization behavior itself
+  - This remains a negative/inconclusive result, not a measured tREFI, and still has not been cross-validated outside WSL2
+
+### Exploratory saved-row pair and pause/re-pressure timing
+
+`src/re_gddr/row_interference_trace.cu` and
+`util/run_row_interference.py` provide a staged, exploratory follow-up to
+`src/RFM_leakage.cu`. They do **not** decode physical sub-banks or measure an
+RFM counter, MAX, or its decrement. A latency cluster alone is not evidence
+of REF/RFM. Repeated requests are not measured DRAM ACT commands.
+
+The tool reuses saved byte offsets in a **new 6 GiB allocation**. Their
+same-bank/same-row relationships are unverified in that allocation, even if
+previous allocations showed repeatability. All jobs in one invocation share
+that allocation; separate invocations do not. The original source is unchanged.
+
+Unlike the original unsynchronized two-block kernel, this tool deliberately
+uses one thread to alternate between two addresses. Every load discards its
+128-byte L2 line first and consumes its result before reading the end clock.
+This measures serial alternating-pair latency, **not concurrent blocking of
+an independent observer**. A repeated single address and two saved members of
+one row are controls, not independently verified physical-row controls.
+No mapping, counter state, or reset is assumed.
+
+From the repository root in WSL, with the existing `rmm_dev` environment:
+
+```bash
+conda activate rmm_dev
+cmake -S src -B src/out/build
+cmake --build src/out/build --target row_interference_trace -j4
+
+# Preparation only: no allocation or CUDA launch. Row IDs are zero-based.
+OUT="results/row_pairs_$(date +%Y%m%d_%H%M%S)"
+python3 util/run_row_interference.py prepare --out "$OUT" \
+  --rows 500 1000 2000 3500 --size-gib 6 --samples 4096 --repeats 5
+
+# Run manually only when ready to allocate 6 GiB:
+python3 util/run_row_interference.py run "$OUT"
+```
+
+The pair stage compares all ordered pairs of the selected saved rows, plus
+probe-only and saved-same-row controls. Conditions are shuffled within each
+repeat with a recorded seed. It does not automatically partition rows into
+sub-banks. Instead, `analyze` reports conservative candidate interference groups
+(see `candidate_groups.json` below). Inspect them alongside the pair matrix,
+control separation, and repeat confidence intervals. Similar latency can have many causes, and an
+inconclusive matrix is a valid result. Start with a small subset; a full
+row-set pair matrix scales quadratically.
+
+For a **manually selected candidate pair**, prepare a separate pause/re-pressure
+experiment (the example row IDs are illustrative, not established groups):
+
+```bash
+RECOVERY="results/row_repressure_$(date +%Y%m%d_%H%M%S)"
+python3 util/run_row_interference.py prepare --stage recovery --out "$RECOVERY" \
+  --rows 500 1000 --size-gib 6 --samples 4096 --repeats 5 \
+  --budgets 128 512 --wait-ns 1000 4000 16000
+python3 util/run_row_interference.py run "$RECOVERY"
+
+# Reanalyze saved samples without allocating GPU memory:
+python3 util/run_row_interference.py analyze "$RECOVERY"
+```
+
+Each recovery trace pauses after a fixed budget of **requested loads**, then
+resumes alternating accesses. Zero-requested-wait jobs are included as
+controls, with the same timing-loop overhead. Requested and actual pauses
+are recorded separately. Pauses are scheduled, not triggered by a supposed
+MAX event. This can characterize empirical wait/re-pressure responses, but
+cannot establish that MAX was reached, that RFM intervened, or that a hidden
+counter was reduced by a fixed amount.
+
+Each new output directory preserves the row-set copy/hash, shuffled job
+manifest, raw samples, device metadata, and run log; rerunning into existing
+raw output is refused. Derived files:
+
+- `pair_matrix.png`: held-out mean of repeat-median pair latencies in cycles.
+- `distributions.png`: pooled histograms and ECDFs for the three conditions.
+- `trace.png`: one preselected held-out pair trace against elapsed globaltimer
+  time, with its control-derived threshold.
+- `pause_response.png`: per-repeat exceedance fractions versus requested wait.
+- `recurrence.png`: requested loads versus elapsed time between latency-cluster
+  starts, excluding intervals crossing deliberate pauses.
+- `repressure.png`: requested loads until the first exceedance after each pause;
+  crosses denote censored segments with no exceedance within the observation.
+- `pair_classification.csv` (pairs stage): each unordered row pair labeled
+  `elevated`, `not_elevated`, or `inconclusive` against the saved-same-row
+  controls of both rows. A pair is labeled `elevated` only when the held-out 95% CIs
+  for **both** ordered directions lie entirely above both controls' CIs, and
+  `not_elevated` only when both lie at or below them. Overlapping CIs or
+  directions that disagree are labeled `inconclusive`.
+- `candidate_groups.json` (pairs stage, also printed): connected components of
+  `elevated` pairs. `candidate_group` means every internal pair is
+  `elevated`. `inconsistent_not_a_group` means some internal pair is not
+  `elevated`, so the tool does not force those rows into a group.
+  `singleton_no_elevated_pair` marks a row with no elevated pair. If no pair is
+  `elevated`, or every pair has the same label, `informative` is false. Any group
+  that is still fully elevated is then marked `uniform_elevation_no_contrast`.
+  These are timing-based candidate interference groups, **not verified sub-banks**.
+  The heatmap cells are annotated E/N/?.
+- `summary.csv`, `clusters.csv`, `recovery.csv`, `aggregate.json`: medians, MAD,
+  p95/p99, extrema, cluster durations, censored observations, and 95% bootstrap
+  intervals over **repeat medians**, not over correlated individual loads.
+
+Detection is fixed before held-out analysis: per-row probe-only repeat 0
+sets `max(median + 6*MAD, 1.5*median)` in clock cycles; each pair uses the larger
+of its two row thresholds. Repeat 0 is excluded from plotted distributions
+and confidence intervals. Check held-out probe-only exceedances for false
+positives; do not adjust thresholds to manufacture favorable spikes.
+Raw output includes every load, including the first; no initial warm-up is
+discarded.
+
+Limitations: load-cycle timings include clock-read/dependency overhead;
+globaltimer intervals also include instrumentation. Buffer writes, cache
+behavior, row hits, queueing, scheduling, ordinary refresh, and clock drift
+can all confound the results. Trials share uncontrolled device history, and
+confidence intervals are within-allocation repeat estimates, not evidence of
+cross-allocation reproducibility. No different-bank control is independently
+verified here. A flat/negative result must not be forced into sub-bank groups.
+Timing measurements cannot determine an exact ACT-to-MAX count or fixed
+counter decrement without independent evidence about the controller.
+
+Validation (no GPU experiment):
+
+```bash
+python3 -m unittest discover -s util -p test_run_row_interference.py
+```
+
+The target compiles for SM 8.9; synthetic CPU tests cover job generation,
+input rejection, non-overwriting preparation, cluster boundaries, censoring,
+and all six plot outputs. GPU behavior remains unvalidated until a manual run.
+
+### Concurrent row-pair validation (RTX 4060, Stage 1)
+
+`util/run_concurrent_rows.py` discovers same-bank candidate rows and measures
+them **within the same live allocation**, rather than trusting offsets saved
+by an earlier process. Defaults: 6 GiB allocation, 32 MiB scan, four evenly
+spaced exact-eight-member candidate rows, 1000 probe samples per job, five
+repeats. Each repeat includes probe-only, a different member of the probe's
+candidate row, and every ordered different-row pair. Job order is shuffled
+with seed 42. The bit-flip hammering stage is disabled.
+
+Three protocols are supported via `--protocol`:
+- `rfm_leakage` (default): runs the exact `RFM_Timing<<<2, 1>>>` two-block
+  kernel structure from `src/RFM_leakage.cu` directly on the discovered
+  same-bank / same-row addresses in the live allocation. Block 0 times
+  `samples` volatile loads (`%clock` before/after load, followed by
+  `discard.global.L2`) on the probe address while Block 1 loops `samples`
+  volatile loads + L2 discards on the secondary address.
+- `paired`: synchronizes two co-resident warps after every pair of requests.
+- `sustained`: runs two co-resident warps in one block (`<<<1, 64>>>`), where
+  the stressor loops until the probe finishes, bounded by `--max-trial-us`.
+
+Commands from the repository root in WSL (build only; run experiments manually):
+
+```bash
+source ~/miniconda3/etc/profile.d/conda.sh
+conda activate rmm_dev
+cmake --build src/out/build --target same_allocation_map -j4
+
+# Preview only: no files or GPU work.
+python3 util/run_concurrent_rows.py
+
+# Explicitly launch the 4-row RFM_leakage.cu experiment on the live mapped bank.
+python3 util/run_concurrent_rows.py --run
+```
+
+`--max-trial-us 10000` is a safety deadline, **not** a wait/recovery interval
+or an RFM timestep. Allowed range: 100..100000 us. A trial that reaches the
+deadline, lacks active stressor loads, or lacks full pressure-loop time
+coverage is rejected; raw samples remain available. No timed-out trial is
+silently treated as a completed negative result. With R selected rows there
+are R*(R+1)*repeats jobs, so larger row counts grow quadratically. Review the
+small experiment before increasing rows, samples, or repeats.
+
+Results go to `results/concurrent_rows_<timestamp>/mapping/concurrent_0/`:
+
+- `selected_rows.csv`, `protocol.txt`, `samples.csv`: row offsets, protocol,
+  and every timed probe load.
+- `trials.csv` (sustained): actual probe/stressor loop spans, observed probe
+  samples, completed stressor requested-load count, and timeout flags.
+  Loop-span coverage does not guarantee simultaneous DRAM service on every
+  sample. The analyzer validates coverage before producing classifications.
+- `summary.csv`, `aggregate.json`: per-job medians/MAD/p95/p99 and held-out
+  repeat-median intervals; sustained summaries also include pressure counts
+  and requests/us.
+- `pair_matrix.png`, `distributions.png`, `repeat_intervals.png`, `trace.png`:
+  pair latency, pooled distributions, repeat uncertainty, and an example
+  time trace.
+- `pair_contrasts.png`, `contrasts.csv`: directional median differences from
+  each probe row's matched same-row control, paired by repeat; the plot also
+  shows mean repeat p99. E/N/? annotations use the existing median-CI pair
+  classification, not the tail plot.
+- `tail_exceedances.png`, `event_thresholds.json`: held-out exceedance
+  fractions with repeat-bootstrap intervals. Per-probe thresholds are frozen
+  from **same-row repeat 0** as `max(median+6*MAD, 1.5*median)`. Probe-only and
+  same-row held-out controls expose background exceedances; these are not
+  identified RFM events. Repeat 0 is excluded from all comparison plots/CIs.
+- `pair_classification.json`, `candidate_groups.json`: conservative
+  `elevated` / `not_elevated` / `inconclusive` pairs and candidate interference
+  groups, using the same rules as the saved-row experiment above.
+
+Analysis can be repeated without launching CUDA:
+
+```bash
+python3 util/analyze_concurrent_rows.py results/concurrent_rows_<timestamp>/mapping/concurrent_0
+python3 -m unittest discover -s util -p test_concurrent_rows.py
+```
+
+The runner checks matplotlib/numpy before starting GPU work. Existing paired
+datasets remain analyzable; paired and sustained runs are separate protocol
+cohorts and must not be pooled. Thresholds/classification rules must not be
+tuned to turn an inconclusive outcome into groups. Confidence intervals are
+exploratory within-allocation estimates, not multiple-comparison-corrected
+physical partitions. Ordinary row-buffer contention, shared-SM scheduling,
+shared flag polling, cache/interconnect traffic, controller queues, clock
+drift, and uncontrolled between-job history remain confounders. Sustained
+mode can test whether independent traffic changes the observed contrast;
+it cannot promise to resolve sub-banks. Compilation and synthetic offline
+tests do not validate device-side overlap or the existence of a latency
+signal; those still require the manual hardware experiment above.
+
+**Stage 1 only:** neither candidate groups nor latency bursts establish
+physical sub-bank membership, RFM, a counter MAX, or a fixed decrement.
+Counter/recovery experiments (Stages 2/3) remain deferred until a repeatable,
+interpretable contrast is established.
 
 ### Multi-warp interference probe
 Setup: RTX 4060 Laptop GPU under WSL2, bank 0 only (`ROW_SET_0.txt`), one probe row (row-set index 3500), aggressors starting at index 500, 3 threads per aggressor warp, burst 16, 20,000 probe rounds per trial, 10 trials per condition. All counts are aggressor accesses issued, not exact ACTs. Detections are "candidate interference", not confirmed REF/RFM.
@@ -678,20 +978,41 @@ Two-bank control (`interference_bank_control`, `util/analyze_bank_control.py`): 
 | diffbank | 0.022 [0.000-0.075] |
 | samerow | 0.76 [0.64-0.82] |
 
+Condition order uses a four-sequence Williams counterbalance, repeated by trial: `idle, samebank, samerow, diffbank`; `samebank, diffbank, idle, samerow`; `diffbank, samerow, samebank, idle`; `samerow, idle, diffbank, samebank`. Before measuring, the executable writes the *planned* order and per-trial sample filenames to `condition_order.csv`. This manifest is not a completion record: on an interrupted run, confirm acquisition from the corresponding files in `samples/` and the allocation log. Across each block of four trial sequences, every condition occurs once at each within-trial position and every ordered transition between distinct conditions occurs once within those sequences. The transition from the last condition of one trial to the first of the next is an additional adjacency and is not included in that Williams balance. For trial counts not divisible by four, the incomplete final block receives the first sequences again, so position/within-trial transition balance is exact only over complete blocks; the repeat runner logs a warning in that case. Use a multiple of four (for example 12) when balanced blocks are desired. Each trial still contains each condition exactly once, and sample CSV filenames and the per-allocation idle-only threshold rule are unchanged. This reduces first-order within-trial order confounding but does not eliminate boundary carryover, time-dependent clock, thermal, power-state, or longer carryover effects; allocation-level before/after clock snapshots do not capture within-trial drift, and trial bootstrap intervals do not correct these effects.
+
+The measurements reported above were collected before this counterbalanced order was introduced (the earlier executable ran conditions in a fixed order). Treat future counterbalanced runs as a separate protocol cohort rather than pooling their trial-level distributions with the historical runs. The four-allocation comparison should use one rebuilt executable and one order protocol throughout.
+
+The exact-8-filter smoke run in `results/bank_control_repeats_20261102_012508/alloc1` also used fixed condition order: its allocation log records `idle, samebank, diffbank, samerow` for both trials. Its two-trial observations therefore remain subject to within-trial order and carryover confounds, despite the separate before/after clock snapshots; those snapshots do not identify per-condition clock state.
+
 The effect needs aggressor rows in the same bank as the probe: different-bank rows with identical traffic are indistinguishable from idle. Caveats: a 3-trial smoke run on a different allocation gave the same samebank/diffbank pattern (20.4 vs 0.03) but a much larger samerow rate (44); samerow p50 was 577–580 ns and p99 1,130–1,139 ns in all three trials, so this was not a single-trial outlier. In the 10-trial `results/bank_control_235824` run, samerow p50 was 352 ns in every trial and p99 ranged from 580–596 ns; its cluster-rate median was 0.76/ms [0.62–0.82]. The discrepancy remains unresolved. The older runs may have grouped merged rows as one row; the current source restricts candidates to groups of exactly 8 offsets, but those samples cannot verify the change. Only these two allocations are available, not the requested four-allocation comparison. Bank membership is still a timing-based candidate assignment. This supports "same-bank row-switching contention", not REF/RFM.
 
 Row-definition check: in the saved `results/bank_control_235824/rows_bank0.txt`, 506 of 507 row groups hold 9 or more offsets and only one holds exactly 8 (a full 2 KiB row at step 256). The first version of `interference_bank_control` accepted any group of at least 8 offsets as a "row", so in that run the `samerow` control (and the samebank/diffbank row choice) may have used merged groups rather than single rows. This is a plausible, unconfirmed cause of the discrepancy. The current `interference_bank_control` source accepts only groups of exactly 8 offsets and writes the group-size histogram to `layout.txt` (`mapping` lines, shown by `analyze_bank_control.py`). The target compiled and linked in WSL, but the build emitted a clock-skew warning. The saved samples predate this change. Raw data is unchanged.
 
-First run with the exact-8 filter and the repeat wrapper (`bash util/run_bank_control_repeats.sh 1 2`, 1 allocation x 2 trials, `results/bank_control_repeats_20261102_012508/alloc1`; user-run): bank 0 has 511 groups, 506 of exactly 8 offsets (others 1:1, 4:1, 5:1, 7:2); bank 1 has 509, 504 of exactly 8. So with the filter, nearly all groups are single 2 KiB rows. The mapper's pair check agrees with the bank assignment (samebank 24/24 conflict, diffbank 24/24 no conflict). Idle-only threshold 736 ns. Cluster rate median [range over 2 trials], clusters/ms: idle 0.000, samebank 24.7 [15.6-33.8], diffbank 0.022, samerow 45.5 [45.1-46.0]. Latency p50/p99 (ns): idle 368/465, diffbank 374/478, samerow 575/1121, samebank 1017/1545. Samebank shifts most of the latency distribution (not just rare spikes), so cluster counts understate it; diffbank matches idle. Samerow is again above idle and its cluster rate exceeds samebank's, with mostly 1-2 probe clusters (samebank 5/20). The merged-row explanation for the low samerow in `bank_control_235824` is therefore not supported (that run's log was not inspected after the change); the samerow behaviour is unexplained. One hypothesis, untested: the 24 samerow pointers cycle 8 blocks of one row, so they put heavy request pressure on one bank even without row switching. Idle trial 0 p50 (304 ns) differs from trial 1 (371 ns), possibly a clock/power-state difference; check the saved clock logs. Two trials in one allocation is a smoke test, not replication; the distribution analyzer and repeat summary executed correctly in it.
+First run with the exact-8 filter and the repeat wrapper (`bash util/run_bank_control_repeats.sh 1 2`, 1 allocation x 2 trials, `results/bank_control_repeats_20261102_012508/alloc1`; user-run): bank 0 has 511 groups, 506 of exactly 8 offsets (others 1:1, 4:1, 5:1, 7:2); bank 1 has 509, 504 of exactly 8. So with the filter, nearly all groups are single 2 KiB rows. The mapper's pair check agrees with the bank assignment (samebank 24/24 conflict, diffbank 24/24 no conflict). Idle-only threshold 736 ns. Cluster rate median [range over 2 trials], clusters/ms: idle 0.000, samebank 24.7 [15.6-33.8], diffbank 0.022, samerow 45.5 [45.1-46.0]. Latency p50/p99 (ns): idle 368/465, diffbank 374/478, samerow 575/1121, samebank 1017/1545. Samebank shifts most of the latency distribution (not just rare spikes), so cluster counts understate it; diffbank matches idle. Samerow is again above idle and its cluster rate exceeds samebank's, with mostly 1-2 probe clusters (samebank 5/20). The merged-row explanation for the low samerow in `bank_control_235824` is therefore not supported (that run's log was not inspected after the change); the samerow behaviour is unexplained. In this historical run, `NUM_AGG=24` but the selected row had 8 offsets, so the address list repeated each offset three times. It was not a 24-distinct-address, same-row traffic control: repeated concurrent addresses may be coalesced or otherwise alter the effective request pattern, and actual DRAM activations are not counted. One hypothesis, untested: repeated requests to the 8 offsets create substantial request pressure on one bank without row switching. Idle trial 0 p50 (304 ns) differs from trial 1 (371 ns), possibly a clock/power-state difference; check the saved clock logs. Two trials in one allocation is a smoke test, not replication; the distribution analyzer and repeat summary executed correctly in it.
+
+The source builds the `samerow` pointer list to length `NUM_AGG` by cycling through the selected row's offsets. With 24 aggressors and an 8-offset sampled row, the list repeats each offset three times. This is a repeated-address traffic control, not a 24-distinct-address same-row control; repeated concurrent addresses may be coalesced or otherwise alter the effective request pattern, and actual DRAM activations are not counted. The row is a timing-derived candidate, not independently verified DRAM activation behavior.
 
 Distribution analysis (`util/analyze_bank_control_dist.py <dir> [--plot]`): pooled percentiles, MAD and stall counts, per-trial p50/p99/p99.9 and maximum, a 50 ns histogram, per-trial cluster rate with a 95% bootstrap CI over trials, probes per cluster, and an optional ECDF plot. On `results/bank_control_235824`, the idle-only threshold is 670 ns; pooled p99 is 478 ns idle, 1,605 ns samebank, 449 ns diffbank, and 588 ns samerow. Same-row shifts latency modestly and consistently in this allocation, but that does not settle the earlier cluster-rate discrepancy. The threshold is never tuned per condition. The CI and per-trial table cover variation within one allocation only, not between allocations; requested accesses are not exact DRAM activations, and latency spikes do not identify REF/RFM.
 
-Fresh-allocation comparison: after completing all allocations, `util/run_bank_control_repeats.sh` now runs `util/analyze_bank_control_repeats.py <session-dir>`, passing the requested allocation and trial counts so incomplete output is flagged. The analyzer also accepts multiple existing allocation directories directly, e.g. `util/analyze_bank_control_repeats.py results/bank_control_smoke_235112/alloc1 results/bank_control_235824/alloc1 --expected-allocations 2 --expected-trials 3`. It keys summaries by full directory path and displays the parent/session plus allocation name, so repeated names such as `alloc1` from different sessions remain separate replication units. This read-only summary reports per-allocation median cluster rates for idle/samebank/diffbank/samerow and an across-allocation median/range. It derives each allocation's threshold from that allocation's idle samples with the unchanged rule above and reports how many comparable allocations show `samebank > idle` and `samebank > diffbank`. The allocation is the replication unit; missing trial files, a short condition, and an incomplete allocation count are surfaced. The runner records timestamped before/after clock-snapshot markers in `session.log` alongside the per-allocation `nvidia-smi` CSVs, improving their correlation with the allocation logs (these are allocation-level snapshots, not per-trial clock measurements). This is descriptive evidence only, not a significance test or proof of a physical mechanism. It does not repair the missing fourth-allocation data: the repeat runner still needs to be run with approval, and all per-trial CSVs remain the source data.
+Fresh-allocation comparison: after completing all allocations, `util/run_bank_control_repeats.sh` now runs `util/analyze_bank_control_repeats.py <session-dir>`, passing the requested allocation and trial counts so incomplete output is flagged. The analyzer also accepts multiple existing allocation directories directly, e.g. `util/analyze_bank_control_repeats.py results/bank_control_smoke_235112/alloc1 results/bank_control_235824/alloc1 --expected-allocations 2 --expected-trials 3`. It keys summaries by full directory path and displays the parent/session plus allocation name, so repeated names such as `alloc1` from different sessions remain separate replication units. This read-only summary reports per-allocation median cluster rates for idle/samebank/diffbank/samerow and an across-allocation median/range. It derives each allocation's threshold from that allocation's idle samples with the unchanged rule above and reports how many comparable allocations show `samebank > idle` and `samebank > diffbank`. The allocation is the replication unit; missing trial files, a short condition, and an incomplete allocation count are surfaced. Across-allocation medians/ranges include only allocations with valid manifests (or historical runs where order was not recorded) and the requested number of usable trials in every condition; partial allocations remain visible in per-allocation rows but do not enter these aggregate summaries. When `condition_order.csv` exists, the summary validates its rows, filenames, collected condition files, trial IDs, and each trial's condition sequence against the requested Williams schedule. Entirely omitted trials are reported as incomplete in the manifest, extra trial IDs are flagged separately, and an unexpected condition order is distinguished from a valid plan. Manifest errors (malformed or incomplete manifests, unexpected order/trials, and sample mismatches) and repeat-set incompleteness (wrong allocation count or fewer than the requested number of usable trials in any condition) produce a nonzero analyzer exit so the repeat runner can propagate them. The repeat runner passes `--require-order-manifest`, so newly collected runs fail validation if the manifest is missing; allocations with such a failed manifest are excluded from across-allocation rate summaries and complete-allocation/comparison counts, and their per-allocation same-bank pattern is labeled "not assessed." Descriptive condition rates remain visible for diagnosis. Direct analysis of historical runs remains backward-compatible and labels absent manifests "not recorded." An incomplete final counterbalance block is reported per allocation and in the final summary as a warning, not a repeat-set failure. The runner records timestamped before/after clock-snapshot markers in `session.log` alongside the per-allocation `nvidia-smi` CSVs, improving their correlation with the allocation logs (these are allocation-level snapshots, not per-trial clock measurements). This is descriptive evidence only, not a significance test or proof of a physical mechanism. It does not repair the missing fourth-allocation data: the repeat runner still needs to be run with approval, and all per-trial CSVs remain the source data.
 
-Analyzer regression test: `python util/test_analyze_bank_control_repeats.py` creates temporary synthetic CSVs for two sessions each named `alloc1`; it checks that both allocations remain separately labeled and counted. The fixture is synthetic bookkeeping validation only, not GPU evidence.
+Malformed CSV quoting, an unexpected header, or surplus columns in `condition_order.csv` are reported as an invalid manifest rather than terminating the repeat summary.
+
+Before creating a results directory, building, or allocating GPU memory, the
+repeat runner checks numpy and matplotlib with the same `python3` used for
+analysis and renders an empty canvas using the headless Agg backend. A
+failed preflight stops explicitly, so missing plotting dependencies cannot
+waste an allocation run. Activate `rmm_dev` before invoking the runner.
+This only checks analysis readiness; it does not validate CUDA, GPU memory
+availability, or scientific reproducibility. A later analysis failure still
+preserves raw data and makes the runner exit nonzero.
+
+The repeat runner accepts an optional third argument for `NUM_AGG` (default 24), for example `bash util/run_bank_control_repeats.sh 4 10 8`. The chosen count is passed explicitly to the binary and included in the timestamped session name and `session.log`. The runner creates a new session directory exclusively and aborts rather than reusing an existing timestamped path, preserving prior outputs if names collide. Build output is saved to `build.log`; if the build fails, the failure is recorded and no GPU allocations are started. If an allocation executable or its analyses fail, any condition has fewer sample CSVs than requested trials, or either `nvidia-smi` snapshot fails, the runner records the failure, attempts remaining allocations and the repeat summary, then exits nonzero. Missing idle samples skip per-allocation analyses and are reported; partial data remains preserved. A clock-snapshot failure does not prevent collection but means the corresponding run lacks that clock metadata. The same-row address vector has length `NUM_AGG`, while the number of active workers is independently set by `AGG_WARPS * THREADS_PER_WARP`; each worker cycles through the vector as it issues accesses. Changing `NUM_AGG` changes the same-row address pattern and the address sets in the other active conditions, but does not itself change worker count. Treat `NUM_AGG=8` and `NUM_AGG=24` as separate address-set sensitivity cohorts, not matched-traffic controls.
+
+Analyzer regression tests: `python util/test_analyze_bank_control_repeats.py -v` use temporary synthetic CSVs to cover allocation discovery and colliding labels, plus condition-order manifest validation (expected Williams sequences, missing trials/files, directories masquerading as samples, malformed CSVs, and incomplete counterbalance blocks). They also check that invalid manifests and incomplete repeat sets return nonzero, required manifests are enforced for fresh runner output, historical runs without manifests remain supported, and invalid-manifest allocations are omitted from aggregate summaries and not given a yes/no pattern assessment. These tests are synthetic bookkeeping validation only, not GPU evidence; the current unvalidated changes have not been executed because local test/build commands were denied.
 
 Timing and synchronization review of `interference_probe_mw_kernel` (code reading only; nothing measured):
-- **Clock units.** Latencies are `clock64()` cycles converted to ns with a fixed clock rate (`toNS` uses the maximum clock; the host uses `cudaDeviceProp.clockRate`). If the SM clock changes (DVFS/P-state, laptop power limits), ns values scale with it while DRAM timing does not. Cluster thresholds in ns are therefore only comparable within a run and between conditions run back to back; record SM clock/P-state per run.
+- **Clock units.** Latencies are `clock64()` cycles converted to ns with a fixed clock rate (`toNS` uses the maximum clock; the host uses `cudaDeviceProp.clockRate`). If the SM clock changes (DVFS/P-state, laptop power limits), ns values scale with it while DRAM timing does not. Cluster thresholds in ns are therefore only comparable within a run and between conditions run back to back; record SM clock/P-state per run. In the Nov. 2, 2026 two-trial bank-control run, allocation-level snapshots changed from 210 MHz SM / 405 MHz memory, P8 before the run to 2625 MHz / 8101 MHz, P0 afterward. These endpoints establish a clock-state change across the allocation, but not when it happened or which condition it affected; they do not justify correcting individual samples.
 - **Timer overhead.** The timed window contains the load plus the second `clock64()` read; its fixed overhead (tens of cycles) has not been calibrated, e.g. by timing an L1-hit load. It shifts all latencies equally and does not affect condition comparisons, but absolute ns values are not DRAM latencies.
 - **Same-SM confound.** Probe and aggressors run in one block on one SM, so aggressor traffic shares that SM's load/store path and the L2 request path with the probe. The diffbank control (identical traffic, probe unaffected) argues against a pure SM/L2-path explanation, but it does not rule out channel-level effects that depend on bank placement.
 - **Start skew.** Warps pass `__syncthreads()` once, then run free. `t0` is taken per thread after the barrier, so warps can differ by a few cycles; the probe's own `t0` is used for all probe timestamps, so only the aggressor deadline is affected.
