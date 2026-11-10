@@ -141,12 +141,19 @@ The runner rebuilds `conf_set` in `src/out/build` and writes results under
 Figures 5a/5b therefore show classification-time latencies, not independent
 validation measurements. Accepted offsets must exceed the logged cutoff;
 this separation is by construction and does not prove physical bank identity.
-`BASE_TIMING.txt` is still collected separately for Figure 6 and Figure 5b's
-self-access filter, so that filter retains cross-allocation uncertainty.
-Existing archived results are not changed; rerun to generate the new data.
+`BASE_TIMING.txt` now records self-access latency for every offset in that
+same allocation and scan. For pair-conflict candidates, the saved self
+measurement is exactly the one used to accept or reject the candidate;
+other offsets receive an additional self measurement. Figure 5b uses the
+logged classification baseline and inclusive self-timing tolerance, not the
+modal latency of a separate scan. Figure 6 still shows the self-access
+distribution and marks its mode. Figure 5b rejects old logs without the
+classification-self-timing marker. Rerun to collect the required data;
+existing archived results cannot supply these missing measurements.
 
 The timing runner also exposes this as `conf_set --pair-timing-file PATH`.
-This option requires `--confirm-runs 0` (the default single-pass mode);
+Add `--self-timing-file PATH` to save the aligned self measurements too.
+These options require `--confirm-runs 0` (the default single-pass mode);
 existing invocations without the option keep their previous behavior.
 
 ### RTX 4060 Laptop GPU Fig. 10-style delay sweep
@@ -670,6 +677,45 @@ This is the setting that gives the lowest latency while not optimizing away our 
    ```
 
 ## Discovery so far
+### RTX 4060: classification-time latency distributions (1 GiB scan)
+
+The following plots are archived in [docs/fig5_6_4060_1gib](docs/fig5_6_4060_1gib/).
+The runner uses a 6 GiB allocation and scans 1 GiB at 256-byte steps
+(4,194,304 candidate offsets). Histogram bins are 10 ns wide; address counts
+use a logarithmic scale.
+
+**Figure 5a - pair-access latency before self-timing filtering.**
+The reference at offset 0 is accessed together with each candidate. Orange
+("Same Bank") denotes accepted conflict-set offsets; blue ("Different Bank")
+denotes all remaining offsets, including candidates rejected by the
+self-timing check. The accepted distribution is concentrated around the
+330 ns bin, while most nonaccepted offsets fall in the 280-300 ns bins.
+
+![RTX 4060 Figure 5a: classification-time pair latency for a 1 GiB scan](docs/fig5_6_4060_1gib/fig5a.png)
+
+**Figure 5b - pair-access latency after self-timing filtering.**
+Accepted offsets remain unchanged. Nonaccepted offsets are retained only
+when their classification-scan self latency is within the classifier's
+inclusive tolerance of its baseline. Compared with Figure 5a, the blue
+280 ns population is substantially reduced and the high-latency blue tail
+is suppressed. The remaining blue/orange bars in the 320 ns bin need not
+have identical latencies: a 10 ns bin can straddle the classification cutoff.
+
+![RTX 4060 Figure 5b: pair latency after classification-scan self-timing filtering](docs/fig5_6_4060_1gib/fig5b.png)
+
+**Figure 6 - self-access latency distribution.**
+This shows each candidate accessed with itself in the classification
+allocation. The modal bin is 280 ns; the "reference" annotation marks this
+histogram mode, not the baseline used for Figure 5b's filter and not a
+measured DRAM timing parameter.
+
+![RTX 4060 Figure 6: classification-scan self-access latency distribution](docs/fig5_6_4060_1gib/fig6.png)
+
+**Interpretation limit:** the bank labels are timing-based classifications,
+not independently verified physical bank identities. Pair latencies and
+candidate self timings are reused from classification, so the resulting
+separation is by construction rather than independent validation.
+
 ### Version 1
 - CUDA version: 12.8 (V12.8.93)
 - Driver Version: 566.07
@@ -711,6 +757,18 @@ This is the setting that gives the lowest latency while not optimizing away our 
    | 256 | 256 | 0.991 | 8 (125 of 127) | 2048 B |
    | 512 | 0 | 1.000 | 4 (127 of 127) | 2048 B |
    | 512 | 1024 | 0.994 | 4 (127 of 127) | 2048 B |
+
+The plot below isolates the 128- and 256-byte step results for references 0
+and 256. The modal group size halves when the scan step doubles, while
+`step × modal group size` remains 2,048 bytes. These are timing-inferred
+candidate row groups, not a direct physical DRAM row-size measurement.
+
+![Candidate row-group size and implied row size at 128- and 256-byte scan steps](docs/row_size/row_size_step128_256.png)
+
+The raw conflict sets, row groups, uncertainty files, and console logs for
+these tests are archived in [`docs/row_size/`](docs/row_size/), under
+`step128/` and `step256/`.
+
 ##### Rows per bank
 - Test: 5 GiB allocation, 1 GiB scan range, step 256, one bank (reference 0), scan Jaccard 0.997
    - union 32,760 offsets, intersection 32,670 offsets
@@ -718,6 +776,38 @@ This is the setting that gives the lowest latency while not optimizing away our 
    - 32,760 / 8 = about 4,095 rows of this bank per GiB
 - Extrapolated to the full 8 GiB card: about 32,700 rows per bank, assuming the bank's rows are spread evenly over all of memory. This is a linear extrapolation from a 1 GiB window, not a measurement
 - The Version 1 estimates (847 to 1,744 rows per GiB, and about 15,000 rows over 5 GiB) came from a noisy classifier and should not be used
+
+**6 GiB allocation, expanded scan-range test (Nov. 10, 2026).** To test
+whether candidate-row counts scale with the scan range, the scan was repeated
+at 1, 2, 3, 4, and 5 GiB, keeping `step=256`, one discovered bank, and the
+other mapper settings fixed. Each row group contained exactly eight offsets,
+and all runs found reference `0` with partner offset `369664`.
+
+| Scan range | Candidate rows (8 offsets/group) | Conflict offsets per scan | Run-1/run-2 Jaccard |
+|---:|---:|---:|---:|
+| 1 GiB | 4,095 | 32,760 | 1.000000 |
+| 2 GiB | 8,191 | 65,528 | 0.999939 |
+| 3 GiB | 12,287 | 98,296 | 1.000000 |
+| 4 GiB | 16,383 | 131,064 | 1.000000 |
+| 5 GiB | 20,479 | 163,832 | 1.000000 |
+
+The counts fit `candidate rows = 4,096 × scan range in GiB − 1` for the
+measured 1–5 GiB points. This supports linear scaling of the mapper's
+candidate-row count for this reference and configuration. It does not directly
+count physical DRAM rows or establish a universal per-bank capacity: bank and
+row membership are timing-based inferences, and each point used a separate
+allocation/process. A 6 GiB scan was attempted but crashed, so estimates beyond
+5 GiB remain unverified.
+
+The graph shows measured counts as filled markers and extrapolated counts as
+outlined markers. The 6–8 GiB values are predictions from the linear fit, not
+measurements:
+
+![Candidate row groups by scan range, with 6–8 GiB linear extrapolation](docs/rows_per_bank/rows_per_bank_1to8gib_extrapolation.png)
+
+The predicted counts are 24,575 at 6 GiB, 28,671 at 7 GiB, and 32,767 at
+8 GiB. Raw output directories and their logs for the five successful runs are
+preserved in [`docs/rows_per_bank/`](docs/rows_per_bank/).
 
 **Exact command used to build the conflict set / row set for this GPU
 (`results/row_sets/ROW_SET_0.txt`).** The generic two-step `conf_set`/`row_set`

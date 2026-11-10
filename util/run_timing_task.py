@@ -90,6 +90,10 @@ def get_parser_conf_set(parser):
         help="Save the exact classification pair latency (ns) for every scanned offset, in scan order. Requires --confirm-runs 0.",
     )
     parser_conf_set.add_argument(
+        "--self-timing-file",
+        help="Save self-access latency (ns) for every scanned offset in the same allocation, reusing classification measurements. Requires --pair-timing-file.",
+    )
+    parser_conf_set.add_argument(
         "--self-timing-tolerance",
         type=int,
         help="Maximum allowed difference between candidate and reference self-timing in ns.",
@@ -279,6 +283,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     match args.task_name:
         case "conf_set":
+            if args.self_timing_file and not args.pair_timing_file:
+                parser.error("--self-timing-file requires --pair-timing-file")
             if args.pair_timing_file and args.confirm_runs:
                 parser.error("--pair-timing-file requires --confirm-runs 0")
             command = [
@@ -291,6 +297,8 @@ if __name__ == "__main__":
             ]
             if args.pair_timing_file:
                 command.append(args.pair_timing_file)
+            if args.self_timing_file:
+                command.append(args.self_timing_file)
             p = subprocess.Popen(
                 command,
             )

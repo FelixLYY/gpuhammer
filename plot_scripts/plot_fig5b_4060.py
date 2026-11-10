@@ -2,15 +2,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 import sys, os
 import math
+import re
+from itertools import zip_longest
 
-# RTX 4060 adaptation of plot_fig5b.py. Two changes from the original:
-#   1. Paths point at results/fig5_6_4060/ (the 6 GiB-scale 4060 data).
-#   2. The "NUMA effects elimination" filter no longer compares each
-#      address's self-access (BASE_TIMING) latency to a hardcoded 320 ns
-#      (an A6000-specific measured baseline). Instead it is compared to this
-#      card's own modal self-access latency, computed directly from this
-#      run's BASE_TIMING.txt (same detection plot_fig6_4060.py uses). No
-#      4060 self-access baseline existed before this script measured one.
+# Use the classifier's self measurements, baseline, and inclusive tolerance.
 
 HAMMER_ROOT = os.environ['HAMMER_ROOT']
 all_addresses = []
@@ -23,40 +18,40 @@ def roundup_m10(x):
     return math.ceil(x / 10.0) * 10
 
 
-def detect_reference_ns(access_time_file):
-    """Modal (most frequent) 10 ns bucket of the self-access timing file."""
-    values = [int(line.strip()) for line in open(access_time_file)]
-    lo = round(min(values), -1)
-    hi = roundup_m10(max(values)) + 1
-    counts, _ = np.histogram(values, bins=range(lo, hi, 10))
-    categories = list(range(lo, hi, 10))
-    categories.pop()
-    idx = int(np.argmax(counts))
-    return categories[idx]
+def read_classification_reference(log_file):
+    with open(log_file) as f:
+        log = f.read()
+    baseline = re.search(r"^\(conf-set\): Base delay: (\d+) ns$", log, re.MULTILINE)
+    tolerance = re.search(r"^\(conf-set\): Self-timing tolerance: (\d+) ns$", log, re.MULTILINE)
+    if ("(conf-set): Self-timing output: classification scan" not in log
+            or baseline is None or tolerance is None):
+        raise ValueError("Classification self timings or metadata missing; rerun run_fig5_6_4060.sh")
+    return int(baseline.group(1)), int(tolerance.group(1))
 
 
 def initialize_data(all_file, access_time_file, conf_set_file, reference_ns, tolerance_ns):
     global max_delay
     global min_delay
-    all_f = open(all_file)
-    conf_f = open(conf_set_file)
-    access_time = open(access_time_file)
-    next_conf = int(conf_f.readline().strip())
-    counter = 0
-    for line in all_f:
-        addr_time = access_time.readline().strip()
-        addr_time = int(addr_time) if next_conf else -1
-        val = int(line.strip())
-        if counter == next_conf:
-            actual_conflicts.append(val)
-            next_conf = conf_f.readline().strip()
-            next_conf = int(next_conf) if next_conf else -1
-        elif abs(addr_time - reference_ns) < tolerance_ns:
-            all_addresses.append(val)
+    with open(all_file) as all_f, open(conf_set_file) as conf_f, open(access_time_file) as access_time:
+        conflicts = iter(int(line.strip()) for line in conf_f)
+        next_conf = next(conflicts, None)
+        for index, (line, self_line) in enumerate(zip_longest(all_f, access_time)):
+            if line is None or self_line is None:
+                raise ValueError("Pair and self timing files have different lengths")
+            addr_time = int(self_line.strip())
+            val = int(line.strip())
+            if index * 256 == next_conf:
+                actual_conflicts.append(val)
+                next_conf = next(conflicts, None)
+            elif abs(addr_time - reference_ns) <= tolerance_ns:
+                all_addresses.append(val)
 
-        max_delay = max(max_delay, val)
-        min_delay = min(min_delay, val)
-        counter += 256
+            max_delay = max(max_delay, val)
+            min_delay = min(min_delay, val)
+        if next_conf is not None:
+            raise ValueError("Conflict offsets do not match the timing scan")
+        if min_delay == math.inf:
+            raise ValueError("Timing scan is empty")
 
     min_delay = round(min_delay, -1)
     max_delay = roundup_m10(max_delay) + 1
@@ -66,12 +61,12 @@ all_file = f"{HAMMER_ROOT}/results/fig5_6_4060/CONFLICT_TIMING.txt"
 access_time_file = f"{HAMMER_ROOT}/results/fig5_6_4060/BASE_TIMING.txt"
 conf_set_file = f"{HAMMER_ROOT}/results/fig5_6_4060/CONF_SET_0.txt"
 
-reference_ns = detect_reference_ns(access_time_file)
-print(f"[plot_fig5b_4060] Using measured self-access reference latency: {reference_ns} ns (+/- 10 ns)")
-with open(f"{HAMMER_ROOT}/results/fig5_6_4060/reference_ns.txt", "w") as f:
-    f.write(f"{reference_ns}\n")
+reference_ns, tolerance_ns = read_classification_reference(
+    f"{HAMMER_ROOT}/results/fig5_6_4060/conf_set.log")
+print(f"[plot_fig5b_4060] Using classification baseline: {reference_ns} ns "
+      f"(+/- {tolerance_ns} ns, inclusive)")
 
-initialize_data(all_file, access_time_file, conf_set_file, reference_ns, 10)
+initialize_data(all_file, access_time_file, conf_set_file, reference_ns, tolerance_ns)
 counts_all, bins = np.histogram(all_addresses, bins=range(min_delay, max_delay, 10))
 counts_actual, _ = np.histogram(actual_conflicts, bins=range(min_delay, max_delay, 10))
 

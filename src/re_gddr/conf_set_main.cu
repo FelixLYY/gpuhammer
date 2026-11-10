@@ -48,6 +48,13 @@ main (int argc, char *argv[])
                 << "Pair-timing and conflict-set output files must differ.\n";
       return 1;
     }
+  if (argc > 15
+      && (std::string (argv[15]) == output_filename
+          || std::string (argv[15]) == argv[14]))
+    {
+      std::cerr << CLI_PREFIX << "Self-timing output must use a distinct file.\n";
+      return 1;
+    }
   auto base_delay_in_window = [&] (uint64_t delay) {
     return max_base_delay == 0
            || (delay >= min_base_delay && delay <= max_base_delay);
@@ -74,6 +81,19 @@ main (int argc, char *argv[])
                     << argv[14] << '\n';
           return 1;
         }
+    }
+
+  std::ofstream self_timing_file;
+  if (argc > 15)
+    {
+      self_timing_file.open (argv[15]);
+      if (!self_timing_file.is_open ())
+        {
+          std::cerr << CLI_PREFIX << "Unable to open self-timing output file: "
+                    << argv[15] << '\n';
+          return 1;
+        }
+      std::cout << CLI_PREFIX << "Self-timing output: classification scan\n";
     }
 
   /* Initialize address pairs */
@@ -174,21 +194,24 @@ main (int argc, char *argv[])
     if (pair_timing_file.is_open ())
       pair_timing_file << pair_delay << '\n';
 
-    /* Found conflict */
-    if (conflict_delay < pair_delay)
-      {
-        pair_candidates++;
+    bool pair_conflict = conflict_delay < pair_delay;
+    if (pair_conflict)
+      pair_candidates++;
 
+    if (pair_conflict || self_timing_file.is_open ())
+      {
         /* Prepare for run of 'step' with itself */
         nc_test.set_addr_lst_host (0, step);
 
         /* Should be in reasonable range of base_delay as in same bank chip */
         uint64_t candidate_self_timing = nc_test.repeat_n_addr_exp ();
+        if (self_timing_file.is_open ())
+          self_timing_file << candidate_self_timing << '\n';
         uint64_t self_timing_difference =
             candidate_self_timing > base_delay
                 ? candidate_self_timing - base_delay
                 : base_delay - candidate_self_timing;
-        if (self_timing_difference <= self_timing_tolerance)
+        if (pair_conflict && self_timing_difference <= self_timing_tolerance)
           {
             offset_file << step << '\n';
             accepted_candidates++;
@@ -202,7 +225,9 @@ main (int argc, char *argv[])
   offset_file.close ();
   if (pair_timing_file.is_open ())
     pair_timing_file.close ();
-  if (!offset_file || !pair_timing_file)
+  if (self_timing_file.is_open ())
+    self_timing_file.close ();
+  if (!offset_file || !pair_timing_file || !self_timing_file)
     {
       std::cerr << CLI_PREFIX << "Failed to write scan output files.\n";
       return 1;
