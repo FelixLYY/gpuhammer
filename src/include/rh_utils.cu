@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <ctime>
 #include <fstream>
 #include <memory>
@@ -236,6 +237,17 @@ uint64_t toNS(uint64_t time)
   /* System variable that should be constant in a run. */
   static long double clock_rate = []()
   {
+    /* Optional override (Hz) when the real SM clock differs from the
+       maximum boost clock reported by the driver. Unset = old behaviour. */
+    if (const char *env = std::getenv("GPUHAMMER_CLOCK_HZ"))
+    {
+      long double hz = std::strtold(env, nullptr);
+      if (hz > 1e8L)
+      {
+        std::cout << "Clock Rate Override (GPUHAMMER_CLOCK_HZ): " << hz << '\n';
+        return hz;
+      }
+    }
     struct cudaDeviceProp device_prop;
     cudaGetDeviceProperties(&device_prop, 0);
     std::cout << "Stable Max Clock Rate: "

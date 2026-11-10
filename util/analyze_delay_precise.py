@@ -10,7 +10,7 @@ from collections import defaultdict
 from statistics import median
 
 
-def load(path):
+def load(path, include_first=False):
     rows = defaultdict(list)
     with open(path) as f:
         for line in f:
@@ -19,12 +19,17 @@ def load(path):
             p = line.strip().split(",")
             if len(p) < 7:
                 continue
+            if int(p[1]) == 0 and not include_first:
+                continue
             rows[int(p[0])].append((float(p[5]), float(p[4]), float(p[6])))
     return rows
 
 
 def main():
     args = sys.argv[1:]
+    include_first = "--include-first" in args
+    if include_first:
+        args.remove("--include-first")
     plot = None
     if "--plot" in args:
         i = args.index("--plot")
@@ -34,7 +39,7 @@ def main():
         raise SystemExit(__doc__)
     series = {}
     for path in args:
-        rows = load(path)
+        rows = load(path, include_first)
         series[path] = rows
         ds = sorted(rows)
         print(f"\n{path}")

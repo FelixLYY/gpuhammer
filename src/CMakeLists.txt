@@ -61,6 +61,12 @@ target_link_libraries(refresh_probe PUBLIC re_lib)
 add_executable(interference_probe ./re_gddr/interference_probe_main.cu)
 target_link_libraries(interference_probe PUBLIC re_lib)
 
+# Two-stage per-sub-bank RFM reverse engineering: stage 1 partitions one
+# bank's row-set into its sub-banks via pairwise RFM-trigger timing, stage 2
+# concentrates hammering on one sub-bank and traces RFM onset vs activations.
+add_executable(subbank_probe ./re_gddr/subbank_probe_main.cu)
+target_link_libraries(subbank_probe PUBLIC re_lib)
+
 add_executable(row_interference_trace ./re_gddr/row_interference_trace.cu)
 
 # Multi-warp variant: concurrent aggressor warps plus a dedicated probe warp

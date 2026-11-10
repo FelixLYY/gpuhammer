@@ -119,6 +119,36 @@ This command will run the following steps:
 
 If a run script is supposed to generate a figure (Figures 2, 5, 6, 8, 10, 11, 12), it is stored in the respective folders: `./results/fig*` . 
 
+### RTX 4060 Laptop GPU Figures 5 and 6
+
+In the configured CUDA/Linux environment, run the following. The runner
+defaults `HAMMER_ROOT` to its own directory and exports it to child processes;
+an explicitly supplied non-empty `HAMMER_ROOT` is preserved.
+The active `python3` must provide Matplotlib and NumPy (for example,
+`conda activate rmm_dev` if using that environment). The runner checks these
+imports before building or starting GPU work.
+
+```bash
+bash run_fig5_6_4060.sh
+# Optional: scan all 6 GiB instead of the default 1 GiB.
+RANGE_GIB=6 bash run_fig5_6_4060.sh
+```
+
+The runner rebuilds `conf_set` in `src/out/build` and writes results under
+`results/fig5_6_4060/`. It generates `CONF_SET_0.txt` and
+`CONFLICT_TIMING.txt` together: one pair latency in ns per scanned offset
+(256-byte steps), using the exact measurement tested by the classifier.
+Figures 5a/5b therefore show classification-time latencies, not independent
+validation measurements. Accepted offsets must exceed the logged cutoff;
+this separation is by construction and does not prove physical bank identity.
+`BASE_TIMING.txt` is still collected separately for Figure 6 and Figure 5b's
+self-access filter, so that filter retains cross-allocation uncertainty.
+Existing archived results are not changed; rerun to generate the new data.
+
+The timing runner also exposes this as `conf_set --pair-timing-file PATH`.
+This option requires `--confirm-runs 0` (the default single-pass mode);
+existing invocations without the option keep their previous behavior.
+
 ### RTX 4060 Laptop GPU Fig. 10-style delay sweep
 
 Run `bash run_fig10_4060.sh` from the repository root in the CUDA/WSL
@@ -346,6 +376,35 @@ src/out/build/same_allocation_map \
   20000000 1 30 1 \
   2>&1 | tee "$OUT.log"
 ```
+
+**Matching `gpu_hammer`'s multi-warp, refresh-sync-delay configuration.**
+By default, same-allocation hammering uses the single-threaded
+`start_simple_hammer` kernel. Four more optional arguments switch to the same
+`start_multi_warp_hammer` kernel and configuration `src/hammer/gpu_hammer.cu`
+and `util/run_campaign.py` use: `NUM_WARP` and `NUM_THREAD` (warp and
+thread-per-warp counts, 1-32 each), `DELAY` (busy-wait additions inserted
+every `PERIOD` hammer rounds, i.e. a refresh-sync delay — see `util/run_delay*`
+for how to derive this), and `PERIOD` (rounds between delay insertions,
+default 1 if omitted). These reuse the same CLI positions as
+`CONCURRENT_ROWS`/`CONCURRENT_SAMPLES`/`CONCURRENT_REPEATS`/
+`CONCURRENT_MAX_TRIAL_NS`; the two uses never overlap, since concurrent
+row-pair timing requires `HAMMER_ITERATIONS == 0`. The resulting hammer still
+runs inside the one live allocation already mapped — same no-cross-process-
+placement-risk guarantee as the default single-threaded hammer:
+
+```bash
+src/out/build/same_allocation_map \
+  4294967296 33554432 15 256 24 2 2097152 "$OUT" \
+  20000000 1 30 1 5 0 0 64 \
+  8 3 0 1 \
+  2>&1 | tee "$OUT.log"
+```
+
+The example above hammers with 8 warps x 3 threads (24 aggressors, matching
+`gpu_hammer`'s 24-sided `AGG_CONFIG` entry), no delay, period 1 — i.e. the
+non-synchronized baseline. `hammer_<reference>.txt` records `mode=multi_warp`
+plus the `num_warp`/`num_thread`/`delay`/`period` used for each attempt so
+multi-warp runs stay distinguishable from the default `mode=simple` runs.
 
 **Running a multi-hour campaign.** `util/run_hammer_campaign.sh` loops the
 command above with fresh allocations until a time budget elapses (not a fixed

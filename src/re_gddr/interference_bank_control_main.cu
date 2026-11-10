@@ -235,8 +235,9 @@ main (int argc, char **argv)
           diff_off.push_back (b1[start1 + i].front ());
           same.push_back (layout + same_off.back ());
           diff.push_back (layout + diff_off.back ());
-          samerow.push_back (layout + row[i % row.size ()]);
         }
+      for (uint64_t i = 0; i < num_agg; i++)
+        samerow.push_back (layout + row[i % row.size ()]);
 
       /* Cross-check with the same conflict test: bank-0 aggressor rows
          should conflict with the probe row, bank-1 rows should not. */
@@ -277,9 +278,27 @@ main (int argc, char **argv)
                        { "samebank", &same, p.burst_size },
                        { "diffbank", &diff, p.burst_size },
                        { "samerow", &samerow, p.burst_size } };
+      const uint64_t order[4][4] = {
+        { 0, 1, 3, 2 },
+        { 1, 2, 0, 3 },
+        { 2, 3, 1, 0 },
+        { 3, 0, 2, 1 },
+      };
+      {
+        auto manifest = open_output (output / "condition_order.csv");
+        manifest << "trial,position,condition,sample_file\n";
+        for (uint64_t t = 0; t < trials; ++t)
+          for (uint64_t position = 0; position < 4; ++position)
+            {
+              const auto &c = conds[order[t % 4][position]];
+              manifest << t << ',' << position << ',' << c.name << ','
+                       << c.name << '_' << t << ".csv\n";
+            }
+      }
       for (uint64_t t = 0; t < trials; ++t)
-        for (auto &c : conds)
+        for (uint64_t position = 0; position < 4; ++position)
           {
+            auto &c = conds[order[t % 4][position]];
             fs::path csv = output / "samples"
                            / (std::string (c.name) + "_" + std::to_string (t)
                               + ".csv");

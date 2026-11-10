@@ -158,8 +158,9 @@ main (int argc, char *argv[])
           cudaDeviceSynchronize ();
           uint64_t out[3];
           cudaMemcpy (out, out_dev, sizeof (out), cudaMemcpyDeviceToHost);
-          if (r == 0)
-            continue; /* warm-up launch, discarded */
+          /* r == 0 is the first launch after setup, the one sync_delay
+             measures; it is kept (repeat column 0) so the two methods can be
+             compared. The analyzer skips it unless --include-first is given. */
           csv << d << ',' << r << ',' << out[0] << ',' << out[1] << ','
               << (double)out[0] / it << ',' << (double)out[1] / it << ','
               << (double)out[0] / out[1] << '\n';

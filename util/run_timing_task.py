@@ -86,6 +86,10 @@ def get_parser_conf_set(parser):
         default="CONF_SET.txt",
     )
     parser_conf_set.add_argument(
+        "--pair-timing-file",
+        help="Save the exact classification pair latency (ns) for every scanned offset, in scan order. Requires --confirm-runs 0.",
+    )
+    parser_conf_set.add_argument(
         "--self-timing-tolerance",
         type=int,
         help="Maximum allowed difference between candidate and reference self-timing in ns.",
@@ -275,9 +279,20 @@ if __name__ == "__main__":
     args = parser.parse_args()
     match args.task_name:
         case "conf_set":
+            if args.pair_timing_file and args.confirm_runs:
+                parser.error("--pair-timing-file requires --confirm-runs 0")
+            command = [
+                f"{HAMMER_ROOT}/src/out/build/conf_set",
+                str(args.size), str(args.range), str(args.it), str(args.step),
+                str(args.threshold), str(args.trgtBankOfs), args.file,
+                str(args.self_timing_tolerance), str(args.min_base_delay),
+                str(args.max_base_delay), str(args.confirm_runs),
+                str(args.refresh_interval), str(args.confirm_percent),
+            ]
+            if args.pair_timing_file:
+                command.append(args.pair_timing_file)
             p = subprocess.Popen(
-                f"{HAMMER_ROOT}/src/out/build/conf_set {args.size} {args.range} {args.it} {args.step} {args.threshold} {args.trgtBankOfs} {args.file} {args.self_timing_tolerance} {args.min_base_delay} {args.max_base_delay} {args.confirm_runs} {args.refresh_interval} {args.confirm_percent}",
-                shell=True,
+                command,
             )
             p.wait()
             sys.exit(p.returncode)

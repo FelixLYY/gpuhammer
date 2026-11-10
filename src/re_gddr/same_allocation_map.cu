@@ -286,13 +286,21 @@ write_offsets (const fs::path &path, const std::vector<uint64_t> &offsets)
 }
 
 /**
- * Runs the project's existing double-sided hammer kernel (start_simple_hammer)
- * against rows already grouped by Experiment::rows(), reusing the SAME live
- * allocation (no file handoff, no second cudaMalloc). Only groups with
+ * Runs the project's existing double-sided hammer kernel against rows
+ * already grouped by Experiment::rows(), reusing the SAME live allocation
+ * (no file handoff, no second cudaMalloc). Only groups with
  * >= min_credible_group_size members are used, since smaller groups are more
  * likely to be incomplete / miscategorized rows (see rows() heuristic above).
  * Each row contributes up to min_credible_group_size addresses to its
  * eviction set, matching verify_all_content()'s own cap.
+ *
+ * By default (num_warp == 0) this uses the same single-threaded
+ * start_simple_hammer kernel as before. When num_warp > 0, it instead uses
+ * start_multi_warp_hammer with the caller-supplied num_warp/num_thread/
+ * delay/period, matching src/hammer/gpu_hammer.cu's multi-warp,
+ * refresh-sync-delay hammering configuration (same kernel, same argument
+ * semantics: it, n=num_warp, k=num_thread, len=aggressors.size(), delay,
+ * period), still inside this same live allocation.
  *
  * Sweeps up to `sweep_count` distinct victim starting positions, evenly
  * spaced across the credible rows, so a multi-hour campaign spends its time
@@ -305,7 +313,8 @@ hammer_bank (const std::string &prefix,
             const std::vector<std::vector<uint64_t>> &groups, uint8_t *layout,
             uint64_t pattern_step, uint64_t hammer_iterations,
             uint64_t num_victims, uint64_t sweep_count, bool stop_on_flip,
-            const fs::path &log_path)
+            const fs::path &log_path, uint64_t num_warp = 0,
+            uint64_t num_thread = 0, uint64_t delay = 0, uint64_t period = 1)
 {
   RowList rows;
   for (const auto &group : groups)
@@ -354,7 +363,12 @@ hammer_bank (const std::string &prefix,
       /* Dummy hammer first, consistent with simple_hammer.cu, to absorb
          device kernel-launch startup overhead before the timed run. */
       start_simple_hammer (rows, aggressors, 1);
-      uint64_t time = start_simple_hammer (rows, aggressors, hammer_iterations);
+      uint64_t time
+          = num_warp > 0
+                ? start_multi_warp_hammer (rows, aggressors, hammer_iterations,
+                                          num_warp, num_thread,
+                                          aggressors.size (), delay, period)
+                : start_simple_hammer (rows, aggressors, hammer_iterations);
       print_time (time);
 
       bool bitflips = verify_all_content (rows, victims, aggressors,
@@ -365,7 +379,14 @@ hammer_bank (const std::string &prefix,
       log << "attempt=" << attempt + 1 << "/" << positions
           << " credible_rows=" << rows.size ()
           << " victims=" << vector_str (victims)
-          << " aggressors=" << vector_str (aggressors) << " time_ns=" << time
+          << " aggressors=" << vector_str (aggressors)
+          << (num_warp > 0
+                  ? " mode=multi_warp num_warp=" + std::to_string (num_warp)
+                        + " num_thread=" + std::to_string (num_thread)
+                        + " delay=" + std::to_string (delay)
+                        + " period=" + std::to_string (period)
+                  : " mode=simple")
+          << " time_ns=" << time
           << " bitflips=" << (bitflips ? 1 : 0) << '\n';
       if (bitflips)
         {
@@ -380,18 +401,43 @@ hammer_bank (const std::string &prefix,
 }
 }
 
+#include "concurrent_row_pairs.cuh"
+
 int
 main (int argc, char **argv)
 {
   try
     {
-      if (argc < 9 || argc > 17)
+      if (argc < 9 || argc > 21 || (argc > 17 && argc != 20 && argc != 21))
         {
           std::cerr << "usage: same_allocation_map SIZE RANGE ITERATIONS STEP "
                        "THRESHOLD MAX_BANKS DISCOVERY_RANGE OUTPUT_DIR "
                        "[HAMMER_ITERATIONS] [NUM_VICTIMS] [SWEEP_COUNT] "
                        "[STOP_ON_FLIP] [LOOKBACK] [PAIR_CHECK] "
-                       "[BLOCK_GRANULARITY] [BLOCK_COUNT]\n"
+                       "[BLOCK_GRANULARITY] [BLOCK_COUNT] "
+                       "[CONCURRENT_ROWS CONCURRENT_SAMPLES CONCURRENT_REPEATS "
+                       "[CONCURRENT_MAX_TRIAL_NS]]\n"
+                       "  These same 4 trailing slots are reinterpreted as "
+                       "NUM_WARP NUM_THREAD DELAY [PERIOD] when "
+                       "HAMMER_ITERATIONS > 0 (concurrent row-pair timing "
+                       "requires HAMMER_ITERATIONS == 0, so the two uses "
+                       "never overlap):\n"
+                       "  NUM_WARP / NUM_THREAD: warp and thread-per-warp "
+                       "counts (1..32 each) for the multi-warp hammer kernel "
+                       "(start_multi_warp_hammer), matching "
+                       "src/hammer/gpu_hammer.cu's configuration instead of "
+                       "the default single-threaded start_simple_hammer\n"
+                       "  DELAY: busy-wait additions inserted every PERIOD "
+                       "hammer rounds (refresh-sync delay, same semantics as "
+                       "gpu_hammer's DELAY)\n"
+                       "  PERIOD: hammer rounds between delay insertions "
+                       "(default 1)\n"
+                       "  CONCURRENT_ROWS: opt-in concurrent row-pair timing "
+                       "(2..64 rows, step=256); samples 2..100000, repeats 3..100\n"
+                       "  CONCURRENT_MAX_TRIAL_NS: 0 uses per-pair barriers "
+                       "(default); 1 selects RFM_leakage.cu<<<2,1>>> mode; "
+                       "100000..100000000 selects independently "
+                       "running probe/stressor loops with a per-trial deadline\n"
                        "  BLOCK_GRANULARITY: if >0 (requires step=128), test "
                        "every offset x+k (k multiple of this value, <256) of "
                        "stable 256-byte blocks against the bank reference "
@@ -439,6 +485,44 @@ main (int argc, char **argv)
           = argc > 15 ? parse_number (argv[15], "block granularity") : 0;
       uint64_t block_count
           = argc > 16 ? parse_number (argv[16], "block count") : 64;
+      /* Positions 17-20 are reinterpreted as NUM_WARP/NUM_THREAD/DELAY/
+         PERIOD when hammering is enabled, and as the CONCURRENT_* group
+         otherwise; the two uses are mutually exclusive since concurrent
+         row-pair timing requires hammer_iterations == 0. */
+      uint64_t num_warp = 0, num_thread = 0, delay = 0, period = 1;
+      uint64_t concurrent_rows = 0, concurrent_samples = 0,
+               concurrent_repeats = 0, concurrent_max_ns = 0;
+      if (argc >= 20 && hammer_iterations > 0)
+        {
+          num_warp = parse_number (argv[17], "num warp");
+          num_thread = parse_number (argv[18], "num thread");
+          delay = parse_number (argv[19], "delay");
+          period = argc == 21 ? parse_number (argv[20], "period") : 1;
+          if (num_warp == 0 || num_warp > 32 || num_thread == 0
+              || num_thread > 32 || period == 0)
+            throw std::invalid_argument (
+                "num warp and num thread must be 1..32, and period must be "
+                ">= 1");
+        }
+      else if (argc >= 20)
+        {
+          concurrent_rows = parse_number (argv[17], "concurrent rows");
+          concurrent_samples = parse_number (argv[18], "concurrent samples");
+          concurrent_repeats = parse_number (argv[19], "concurrent repeats");
+          concurrent_max_ns = argc == 21
+              ? parse_number (argv[20], "concurrent max trial ns") : 0;
+          if (concurrent_rows < 2 || concurrent_rows > 64
+              || concurrent_samples < 2 || concurrent_samples > 100000
+              || concurrent_repeats < 3 || concurrent_repeats > 100
+              || step != 256)
+            throw std::invalid_argument ("invalid concurrent configuration");
+          if (concurrent_max_ns && concurrent_max_ns != 1
+              && (concurrent_max_ns < 100000
+                  || concurrent_max_ns > 100000000))
+            throw std::invalid_argument (
+                "concurrent max trial ns must be 0, 1 (rfm_leakage), or "
+                "100000..100000000");
+        }
       if (block_granularity > 128 || (block_granularity > 0 && step != 128)
           || block_count == 0)
         throw std::invalid_argument (
@@ -611,10 +695,16 @@ main (int argc, char **argv)
           auto groups = experiment.rows (first, output / ("rows_" + prefix + ".txt"),
                                          output / ("uncertain_" + prefix + ".txt"),
                                          lookback);
+          if (concurrent_rows)
+            concurrent_pairs::run(probe.get_addr_layout(), groups, step,
+                                  concurrent_rows, concurrent_samples,
+                                  concurrent_repeats, output / ("concurrent_" + prefix),
+                                  concurrent_max_ns);
           if (hammer_iterations > 0)
             hammer_bank (prefix, groups, probe.get_addr_layout (), step,
                         hammer_iterations, num_victims, sweep_count,
-                        stop_on_flip, output / ("hammer_" + prefix + ".txt"));
+                        stop_on_flip, output / ("hammer_" + prefix + ".txt"),
+                        num_warp, num_thread, delay, period);
         }
       std::cout << "complete; outputs: " << output.string () << std::endl;
       return 0;

@@ -1,4 +1,6 @@
 #!/bin/bash
+set -euo pipefail
+
 # Fig. 5/6 data generation, adapted for the RTX 4060 Laptop GPU (8 GiB).
 #
 # The original execute_fig5_6.sh scans a 47 GiB allocation, sized for the
@@ -33,14 +35,15 @@ echo "-------------------------------------------"
 echo ""
 echo "[INFO] RTX 4060 Fig. 5/6 setup: size=$SIZE range=$RANGE step=$STEP it=$IT threshold=$THRESHOLD"
 
-echo "[INFO] Generating CONF_SET_0.txt (bank-0 conflict set, reference offset 0)"
-python3 $HAMMER_ROOT/util/run_timing_task.py conf_set --size $SIZE --range $RANGE --it $IT --step $STEP --threshold $THRESHOLD --trgtBankOfs 0 --file $HAMMER_ROOT/results/fig5_6_4060/CONF_SET_0.txt 2>&1 | tee $HAMMER_ROOT/results/fig5_6_4060/conf_set.log
-sleep 3s
-
-echo "[INFO] Generating CONFLICT_TIMING.txt (addr 0 vs sweeping addr)"
-python3 $HAMMER_ROOT/util/run_timing_task.py gt --range $RANGE --size $SIZE --it $IT --step $STEP --file $HAMMER_ROOT/results/fig5_6_4060/CONFLICT_TIMING.txt
+echo "[INFO] Generating CONF_SET_0.txt and CONFLICT_TIMING.txt from the same classification measurements"
+python3 "$HAMMER_ROOT/util/run_timing_task.py" conf_set \
+    --size "$SIZE" --range "$RANGE" --it "$IT" --step "$STEP" \
+    --threshold "$THRESHOLD" --trgtBankOfs 0 \
+    --file "$HAMMER_ROOT/results/fig5_6_4060/CONF_SET_0.txt" \
+    --pair-timing-file "$HAMMER_ROOT/results/fig5_6_4060/CONFLICT_TIMING.txt" \
+    2>&1 | tee "$HAMMER_ROOT/results/fig5_6_4060/conf_set.log"
 sleep 3s
 
 echo "[INFO] Generating BASE_TIMING.txt (self-access timing, no conflict)"
-python3 $HAMMER_ROOT/util/run_timing_task.py gt --same --range $RANGE --size $SIZE --it $IT --step $STEP --file $HAMMER_ROOT/results/fig5_6_4060/BASE_TIMING.txt
+python3 "$HAMMER_ROOT/util/run_timing_task.py" gt --same --range "$RANGE" --size "$SIZE" --it "$IT" --step "$STEP" --file "$HAMMER_ROOT/results/fig5_6_4060/BASE_TIMING.txt"
 sleep 3s

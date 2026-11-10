@@ -25,7 +25,7 @@ iterations=10000
 
 # Memory Properties
 addr_step=256             # Must match the <step> used to generate the row_set
-mem_size=5368709120       # 5 GiB: same allocation size used by the rows_per_bank scan
+mem_size=6442450944       # 6 GiB (the row set was discovered in a 5 GiB allocation)
 
 # File paths
 mkdir -p $HAMMER_ROOT/src/log/delay

@@ -35,6 +35,19 @@ main (int argc, char *argv[])
   /* Accepted base-delay window in ns; max of 0 disables the guard */
   uint64_t min_base_delay = argc > 9 ? parse_u64 (argv[9]) : 0;
   uint64_t max_base_delay = argc > 10 ? parse_u64 (argv[10]) : 0;
+  uint64_t confirm_runs = argc > 11 ? parse_u64 (argv[11]) : 0;
+  if (argc > 14 && confirm_runs > 0)
+    {
+      std::cerr << CLI_PREFIX
+                << "Pair-timing output requires confirm_runs=0.\n";
+      return 1;
+    }
+  if (argc > 14 && std::string (argv[14]) == output_filename)
+    {
+      std::cerr << CLI_PREFIX
+                << "Pair-timing and conflict-set output files must differ.\n";
+      return 1;
+    }
   auto base_delay_in_window = [&] (uint64_t delay) {
     return max_base_delay == 0
            || (delay >= min_base_delay && delay <= max_base_delay);
@@ -49,6 +62,18 @@ main (int argc, char *argv[])
       std::cerr << CLI_PREFIX << "Unable to open output file: "
                 << output_filename << '\n';
       return 1;
+    }
+
+  std::ofstream pair_timing_file;
+  if (argc > 14)
+    {
+      pair_timing_file.open (argv[14]);
+      if (!pair_timing_file.is_open ())
+        {
+          std::cerr << CLI_PREFIX << "Unable to open pair-timing output file: "
+                    << argv[14] << '\n';
+          return 1;
+        }
     }
 
   /* Initialize address pairs */
@@ -82,7 +107,6 @@ main (int argc, char *argv[])
   /* Robust mode: the baseline is refreshed every refresh_interval candidates
      and each candidate is re-tested confirm_runs times against a baseline
      measured immediately before it, so clock changes cancel out. */
-  uint64_t confirm_runs = argc > 11 ? parse_u64 (argv[11]) : 0;
   uint64_t refresh_interval = argc > 12 ? parse_u64 (argv[12]) : 512;
   uint64_t confirm_percent = argc > 13 ? parse_u64 (argv[13]) : 80;
   uint64_t needed_confirms = (confirm_runs * confirm_percent + 99) / 100;
@@ -146,8 +170,12 @@ main (int argc, char *argv[])
   nc_test.loop_range ([&] (uint64_t step) {
     nc_test.set_addr_lst_host (1, step);
 
+    uint64_t pair_delay = nc_test.repeat_n_addr_exp ();
+    if (pair_timing_file.is_open ())
+      pair_timing_file << pair_delay << '\n';
+
     /* Found conflict */
-    if (conflict_delay < nc_test.repeat_n_addr_exp ())
+    if (conflict_delay < pair_delay)
       {
         pair_candidates++;
 
@@ -172,6 +200,13 @@ main (int argc, char *argv[])
   });
 
   offset_file.close ();
+  if (pair_timing_file.is_open ())
+    pair_timing_file.close ();
+  if (!offset_file || !pair_timing_file)
+    {
+      std::cerr << CLI_PREFIX << "Failed to write scan output files.\n";
+      return 1;
+    }
 
   /* Re-measure the baseline to detect clock drift during the scan */
   nc_test.set_addr_lst_host (0, offset_to_bank);

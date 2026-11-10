@@ -6,7 +6,8 @@ import math
 # RTX 4060 adaptation of plot_fig5a.py: only the input/output paths change
 # (results/fig5_6_4060/ instead of results/fig5_6/ and results/row_sets/),
 # to match the 6 GiB-scale data produced by execute_fig5_6_4060.sh. The
-# histogram/split logic is unchanged.
+# histogram/split logic is unchanged. CONFLICT_TIMING.txt now contains the
+# exact pair measurements used to classify CONF_SET_0.txt, not a later scan.
 
 HAMMER_ROOT = os.environ['HAMMER_ROOT']
 all_addresses = []
