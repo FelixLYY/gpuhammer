@@ -402,6 +402,7 @@ hammer_bank (const std::string &prefix,
 }
 
 #include "concurrent_row_pairs.cuh"
+#include "rfm_set_probe.cuh"
 
 int
 main (int argc, char **argv)
@@ -459,7 +460,18 @@ main (int argc, char **argv)
                        "rows (default 1)\n"
                        "  STOP_ON_FLIP: 1 to stop sweeping a reference's rows "
                        "once a bit flip is found, 0 to test all positions "
-                       "(default 0)\n";
+                       "(default 0)\n"
+                       "  Environment RFM_SET_MAX_N=<n> (1..1024) enables the "
+                       "same-bank RFM set probe after row grouping: one row is "
+                       "the primary and up to n other rows of the bank are "
+                       "loaded by n single-thread warps; the full set is then "
+                       "reduced to a minimal triggering set. Tuning variables: "
+                       "RFM_SET_N_LIST, RFM_SET_SAMPLES, RFM_SET_REPEATS, "
+                       "RFM_SET_THRESHOLD, RFM_SET_MIN_SPIKES, "
+                       "RFM_SET_SHIFT_PERCENT, RFM_SET_REDUCE, "
+                       "RFM_SET_CONTROL, RFM_SET_SEED, RFM_SET_PRIMARY_ROW, "
+                       "RFM_SET_MAX_LOADS, RFM_SET_PAUSE_MS (see "
+                       "rfm_set_probe.cuh)\n";
           return 2;
         }
       uint64_t size = parse_number (argv[1], "size");
@@ -551,6 +563,8 @@ main (int argc, char **argv)
       if (fs::exists (output) && !fs::is_empty (output))
         throw std::runtime_error ("output directory is not empty: " + output.string ());
       fs::create_directories (output);
+      rfm_set::Config rfm_config = rfm_set::config_from_environment ();
+      std::vector<rfm_set::BankRows> rfm_banks;
       re_gddr::ConflictProber probe (2, size, range, iterations, step);
       Experiment experiment (probe, range, step, threshold);
       uint64_t baseline = 0;
@@ -695,6 +709,8 @@ main (int argc, char **argv)
           auto groups = experiment.rows (first, output / ("rows_" + prefix + ".txt"),
                                          output / ("uncertain_" + prefix + ".txt"),
                                          lookback);
+          if (rfm_config.enabled)
+            rfm_banks.push_back ({ prefix, groups });
           if (concurrent_rows)
             concurrent_pairs::run(probe.get_addr_layout(), groups, step,
                                   concurrent_rows, concurrent_samples,
@@ -706,6 +722,9 @@ main (int argc, char **argv)
                         stop_on_flip, output / ("hammer_" + prefix + ".txt"),
                         num_warp, num_thread, delay, period);
         }
+      if (rfm_config.enabled)
+        rfm_set::run_all (rfm_banks, probe.get_addr_layout (), output,
+                          rfm_config);
       std::cout << "complete; outputs: " << output.string () << std::endl;
       return 0;
     }

@@ -850,6 +850,7 @@ awk 'NF==8' "$OUT/rows_0.txt" > results/row_sets/ROW_SET_0.txt
 
    - All 4,095 row groups in each run have exactly 16 members at 128-byte steps
 - Observation: a 2 KiB row is made of eight separate 256-byte blocks. Each block is contiguous, with every tested byte in the same row and bank, but the eight blocks are scattered across the address space rather than adjacent
+- Detailed raw outputs and logs for the three `BLOCK_GRANULARITY=1` runs are archived in [`docs/256-byte-block/`](docs/256-byte-block/).
 ##### Limits
 - Only bank 0 was checked at the block level, and only a 1 GiB window of the 8 GiB card was scanned
 - The timing probe cannot separate bytes within one 32-byte DRAM sector, so "every byte" means "every sector"
@@ -1091,6 +1092,63 @@ signal; those still require the manual hardware experiment above.
 physical sub-bank membership, RFM, a counter MAX, or a fixed decrement.
 Counter/recovery experiments (Stages 2/3) remain deferred until a repeatable,
 interpretable contrast is established.
+
+### Same-bank RFM set probe (`RFM_SET_*`)
+
+Inside the same live allocation as `same_allocation_map`, one row of a bank is
+the **primary**. One observer thread times repeated loads of the primary
+address (the `RFM_leakage_sweep` latency trace) while **N warps, one active
+thread each**, repeatedly load N *other* rows of the same bank. N is swept; if
+the full set (N = `--max-n`) raises the primary's latency, rows are removed in
+halving chunks (then one at a time) to find a **minimal set that still
+triggers**, i.e. how many simultaneous row loads are needed. The same N rows of
+a different bank are run as a control, an unloaded baseline is interleaved with
+every repeat, and all trials are shuffled within each repeat.
+
+```bash
+cmake --build src/out/build --target same_allocation_map -j4
+python3 src/rfm/run_rfm_set.py                      # map, probe, reduce, plot
+python3 src/rfm/run_rfm_set.py --dry-run             # print the command only
+python3 src/rfm/run_rfm_set.py --max-n 32 --repeats 7 --pause-ms 300
+python3 src/rfm/run_rfm_set.py --plot-only results/rfm_set_<timestamp>/mapping
+```
+
+The probe is enabled by environment variables (the positional arguments of
+`same_allocation_map` are already overloaded); `run_rfm_set.py` sets them from
+its options. Setting `RFM_SET_MAX_N` enables it: `RFM_SET_N_LIST`,
+`RFM_SET_SAMPLES`, `RFM_SET_REPEATS`, `RFM_SET_THRESHOLD`, `RFM_SET_MIN_SPIKES`,
+`RFM_SET_SHIFT_PERCENT`, `RFM_SET_REDUCE`, `RFM_SET_CONTROL`, `RFM_SET_SEED`,
+`RFM_SET_PRIMARY_ROW`, `RFM_SET_MAX_LOADS`, `RFM_SET_PAUSE_MS` (documented in
+`src/re_gddr/rfm_set_probe.cuh`).
+
+**Trigger rule.** A trial counts as triggered if at least `MIN_SPIKES` primary
+samples exceed the spike threshold (default `max(1500, 3 x baseline median)`)
+**or** its median reaches `SHIFT_PERCENT` (default 200%) of the baseline median.
+The second condition matters: on the RTX 4060 the effect is mostly a
+whole-trace **level shift** (about 550 -> 1500-3000 cycles) that never crosses
+the spike threshold, so a spike count alone misses it. A set triggers if a
+strict majority of its repeats do. Reduction assumes triggering is monotone in
+the set and tests the empty set never; each final member is re-tested.
+
+Results (`rfm_set_<reference>/` in the output directory; graphs in
+`rfm_set_graphs/<reference>/`):
+
+- `trials.csv`, `sweep_summary.csv`, `rows.csv`, `protocol.txt`: every trial,
+  the N curve, the rows used, and all parameters including the auto threshold.
+- `reduction.csv`, `minimal_set.csv`: each reduction test and the minimal set,
+  with a per-member retest (`needed`).
+- `runs/<series>_n<NNNN>_rep<RR>/RFM_Leakage_data.txt`: raw primary latencies,
+  readable by `plot_rfm.py`.
+- `traces.png` (one trace per series and N), `summary.png` (spikes and median
+  vs N), `reduction.png`, plus per-trial traces in `runs/`.
+
+**Caveats.** Rows are candidate rows from the mapper's heuristic grouping, not
+verified. A same-bank latency rise is consistent with RFM but also with ordinary
+bank contention; the other-bank control removes shared-SM, interconnect and
+load-volume explanations, not same-bank queueing. Primary and secondary blocks
+run on different SMs (`secondary_blocks_on_observer_sm` in `trials.csv`).
+Results can depend on what ran just before (see `--pause-ms`); a reduced set
+that does not re-trigger consistently is flagged as marginal.
 
 ### Multi-warp interference probe
 Setup: RTX 4060 Laptop GPU under WSL2, bank 0 only (`ROW_SET_0.txt`), one probe row (row-set index 3500), aggressors starting at index 500, 3 threads per aggressor warp, burst 16, 20,000 probe rounds per trial, 10 trials per condition. All counts are aggressor accesses issued, not exact ACTs. Detections are "candidate interference", not confirmed REF/RFM.

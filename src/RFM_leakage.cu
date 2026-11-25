@@ -31,7 +31,7 @@ inline void gpuAssert(cudaError_t code, const char *file, int line, bool abort=t
         }
 }
 
-#define TimeElements 1000
+#define TimeElements 100000
 #define NUM_Elems_CacheBlock 32
 static uint32_t* pages_2MB;
 
@@ -50,10 +50,9 @@ __device__ uint get_smid(void) {
 __global__ void RFM_Timing(volatile uint32_t* BaseAddress,
                            volatile uint32_t* SecondaryAddress,
                            uint32_t* dummyVar,
-                           uint32_t* times)
+                           uint32_t* times,
+                           int secondary_loads)
 {
-
-    
 
     if(blockIdx.x == 0)
     {   
@@ -99,15 +98,15 @@ __global__ void RFM_Timing(volatile uint32_t* BaseAddress,
     { 
         int temp;
         uint64_t start,end;
-        /* start = clock64();
-        end = start;
-        while(end - start < 5000 )
-        {
-            end = clock64();
-        }
-        *dummyVar += end - start;  */ 
+        // start = clock64();
+        // end = start;
+        // while(end - start < 5000 )
+        // {
+        //     end = clock64();
+        // }
+        // *dummyVar += end - start;  
         //#pragma unroll 1
-        for(int k=0; k <1000; k++)
+        for(int k=0; k < secondary_loads; k++)
         {    
             asm volatile ("ld.volatile.global.u32 %0, [%1];" : "=r"(temp) : "l"(SecondaryAddress));
             
@@ -161,6 +160,7 @@ __global__ void RFM_Timing(volatile uint32_t* BaseAddress,
 }
 
 
+#ifndef RFM_LEAKAGE_KERNEL_ONLY
 int main(int argc, char *argv[])
 {
     FILE* fptr;
@@ -199,6 +199,11 @@ int main(int argc, char *argv[])
     // Convert the second argument to an integer
     int first = atoi(argv[1]);
     int secondary = atoi(argv[2]);
+    int secondary_loads = (argc >= 4) ? atoi(argv[3]) : 1000;
+    if (secondary_loads < 1) {
+        printf("secondary_loads must be at least 1\n");
+        return 1;
+    }
 
     vector <uint32_t*> addresses;
     /* while(1)
@@ -233,10 +238,7 @@ int main(int argc, char *argv[])
     
 
     
-    RFM_Timing<<<2,1>>>(f,
-                        s,
-                        dummy,
-                        times);
+    RFM_Timing<<<2,1>>>(f, s, dummy, times, secondary_loads);
     
     
     cudaDeviceSynchronize();
@@ -257,3 +259,4 @@ int main(int argc, char *argv[])
 
     
 }
+#endif
