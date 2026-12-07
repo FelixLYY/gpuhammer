@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <vector>
 
@@ -50,6 +51,37 @@ inline std::vector<size_t> reduce_set(
     chunk /= 2;
   }
   return set;
+}
+
+// Idle-cycle values for the idle sweep: 0 (the reference), then start, 2*start,
+// ... below max, then max itself.
+inline std::vector<uint64_t> idle_sweep_values(uint64_t start, uint64_t max) {
+  std::vector<uint64_t> values = {0};
+  for (uint64_t value = std::max<uint64_t>(start, 1); value < max; value *= 2)
+    values.push_back(value);
+  if (max) values.push_back(max);
+  return values;
+}
+
+struct IdleCutoff {
+  uint64_t last_triggering;  // largest tested idle value that still triggers
+  uint64_t first_clear;      // smallest tested idle value that no longer triggers
+};
+
+// Bisects (last_triggering, first_clear) for at most `steps` tests, assuming a
+// trigger at `last_triggering` and none at `first_clear` and that triggering
+// does not come back as the idle time grows. The bounds are never re-tested.
+inline IdleCutoff refine_idle_cutoff(
+    uint64_t last_triggering, uint64_t first_clear, unsigned steps,
+    const std::function<bool(uint64_t)> &triggers) {
+  for (unsigned step = 0; step < steps && first_clear - last_triggering > 1; ++step) {
+    uint64_t middle = last_triggering + (first_clear - last_triggering) / 2;
+    if (triggers(middle))
+      last_triggering = middle;
+    else
+      first_clear = middle;
+  }
+  return {last_triggering, first_clear};
 }
 
 }  // namespace rfm_set

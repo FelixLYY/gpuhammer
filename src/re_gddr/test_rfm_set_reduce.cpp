@@ -84,6 +84,41 @@ int main() {
     }
     CHECK(result.size() == 3);
   }
+  // Idle sweep values: 0, doubling from start, and max itself.
+  {
+    CHECK((rfm_set::idle_sweep_values(64, 512) ==
+           std::vector<uint64_t>{0, 64, 128, 256, 512}));
+    CHECK((rfm_set::idle_sweep_values(64, 300) ==
+           std::vector<uint64_t>{0, 64, 128, 256, 300}));
+    CHECK((rfm_set::idle_sweep_values(64, 64) == std::vector<uint64_t>{0, 64}));
+    CHECK((rfm_set::idle_sweep_values(0, 4) == std::vector<uint64_t>{0, 1, 2, 4}));
+    CHECK((rfm_set::idle_sweep_values(64, 0) == std::vector<uint64_t>{0}));
+  }
+  // Bisection converges on the true cutoff and never re-tests the bounds.
+  {
+    for (uint64_t cutoff : {1, 2, 100, 127, 128, 200}) {
+      std::vector<uint64_t> tested;
+      auto triggers = [&](uint64_t idle) {
+        tested.push_back(idle);
+        return idle < cutoff;
+      };
+      auto found = rfm_set::refine_idle_cutoff(0, 256, 16, triggers);
+      CHECK(found.last_triggering + 1 == found.first_clear);
+      CHECK(found.first_clear == cutoff);
+      for (uint64_t idle : tested) CHECK(idle > 0 && idle < 256);
+      CHECK(tested.size() <= 8);
+    }
+    // A step budget stops the search early with the bracket still valid.
+    auto triggers = [](uint64_t idle) { return idle < 100; };
+    auto found = rfm_set::refine_idle_cutoff(0, 1024, 3, triggers);
+    CHECK(found.last_triggering < 100 && found.first_clear >= 100);
+    CHECK(found.first_clear - found.last_triggering == 128);
+    // Adjacent bounds need no test at all.
+    bool called = false;
+    auto never = [&](uint64_t) { called = true; return true; };
+    auto same = rfm_set::refine_idle_cutoff(5, 6, 4, never);
+    CHECK(!called && same.last_triggering == 5 && same.first_clear == 6);
+  }
   std::printf(failures ? "FAILED\n" : "OK\n");
   return failures ? 1 : 0;
 }

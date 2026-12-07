@@ -470,8 +470,17 @@ main (int argc, char **argv)
                        "RFM_SET_THRESHOLD, RFM_SET_MIN_SPIKES, "
                        "RFM_SET_SHIFT_PERCENT, RFM_SET_REDUCE, "
                        "RFM_SET_CONTROL, RFM_SET_SEED, RFM_SET_PRIMARY_ROW, "
-                       "RFM_SET_MAX_LOADS, RFM_SET_PAUSE_MS (see "
-                       "rfm_set_probe.cuh)\n";
+                       "RFM_SET_MAX_LOADS, RFM_SET_PAUSE_MS, RFM_SET_SUBBANK_N "
+                       "(cluster the bank's rows into this many candidate "
+                       "sub-banks first and run the sweep once per cluster), "
+                       "RFM_SET_HAMMER_VERIFY=1 (hammer+bit-flip-verify the "
+                       "reduced set once it confirms, using it as the "
+                       "aggressor rows and the primary row as victim), "
+                       "RFM_SET_EXTEND=1 (test every other eligible row in "
+                       "the bank against the reduced set to find more rows "
+                       "sharing the primary's RFM/sub-bank group; see "
+                       "RFM_SET_SUBBANK_*, RFM_SET_HAMMER_* and "
+                       "RFM_SET_EXTEND_* in rfm_set_probe.cuh)\n";
           return 2;
         }
       uint64_t size = parse_number (argv[1], "size");
@@ -723,7 +732,7 @@ main (int argc, char **argv)
                         num_warp, num_thread, delay, period);
         }
       if (rfm_config.enabled)
-        rfm_set::run_all (rfm_banks, probe.get_addr_layout (), output,
+        rfm_set::run_all (rfm_banks, probe.get_addr_layout (), step, output,
                           rfm_config);
       std::cout << "complete; outputs: " << output.string () << std::endl;
       return 0;
